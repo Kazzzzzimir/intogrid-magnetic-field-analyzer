@@ -1,13 +1,14 @@
 {
   "expo": {
-    "name": "magnetni-tok",
+    "name": "Magnetni tok",
     "slug": "magnetni-tok",
     "version": "1.0.0",
-    "orientation": "portrait",
+    "orientation": "default",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "runtimeVersion": "exposdk:58.0.0"
     },
     "android": {
       "adaptiveIcon": {
@@ -20,6 +21,16 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "backgroundColor": "#0b0d10",
+    "extra": {
+      "eas": {
+        "projectId": "6c0dc9ba-a60b-4678-b563-f65de3fa01ce"
+      }
+    },
+    "owner": "kazzzzzimir",
+    "updates": {
+      "url": "https://u.expo.dev/6c0dc9ba-a60b-4678-b563-f65de3fa01ce"
     }
   }
 }

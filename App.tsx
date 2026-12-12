@@ -1,20 +1,1704 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Appearance, Image, Linking, Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { StyleSheet, Text, View } from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { DeviceMotion, MagnetometerUncalibrated } from 'expo-sensors';
+import { useKeepAwake } from 'expo-keep-awake';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { analyzeWithMotion, type MotionSample } from './src/motion';
+import { analyze, AUTO_FREQS, backgroundLevel, dominantDirection, icnirpRef, VFD_RANGE, type AnalysisOutput, type FreqRange, type AxisChoice, type Msg, type Sample } from './src/analysis';
+import { buildCsv, buildCsvMulti } from './src/csv';
+import { computeSpectrum, resampleSpectrum } from './src/spectrum';
+import { archiveAdd, archiveDelete, archiveMotion, archiveSamples, buildBackup, importBackup, loadIndex, renameForShare, writeShareFile, type ArchiveEntry } from './src/archive';
+import * as Print from 'expo-print';
+import { buildReportHtml, type ReportItem } from './src/report';
+import { demoSamples } from './src/demo';
+import { type YScale, applyPalette, C, DARK, HarmonicBars, LIGHT, SpectrumPlot, TrendPlot, waveformRange, type TrendPoint, LIVE_AXES, LivePlot, liveColor, WaveformPlot, type LiveAxis } from './src/charts';
+import { I18nContext, makeI18n, useI18n, type Lang } from './src/i18n';
 
-export default function App() {
+type FreqMode = 'auto' | 50 | 60 | 'vfd' | 'p';
+type Nom = number | number[] | FreqRange;
+type PhaseLabel = 'L1' | 'L2' | 'L3' | 'N' | '1' | '2' | '3' | '4';
+
+interface Measurement {
+  id: number;
+  label: string;
+  samples: Sample[];
+  axis: AxisChoice;
+  nominal: Nom;
+  result: AnalysisOutput;
+  demo: boolean;
+  /** ime ali mesto meritve, ki ga vpiše uporabnik (neobvezno) */
+  name?: string;
+  /** čas meritve (ms) */
+  ts?: number;
+  /** id v arhivu, če je meritev odprta iz arhiva */
+  fromArchive?: number;
+  /** gibanje telefona med meritvijo (giroskop, pospeškometer) */
+  motion?: MotionSample[];
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+const fmtDay = (ts: number) => { const d = new Date(ts); return `${d.getDate()}. ${d.getMonth() + 1}. ${d.getFullYear()}`; };
+const fmtDateTime = (ts: number) => { const d = new Date(ts); return `${fmtDay(ts)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+
+/** ime meritve za prikaz: vodnik · ime · DEMO */
+const measLabel = (m: Measurement) => [m.label, m.name, m.fromArchive && m.ts ? fmtDay(m.ts) : '', m.demo ? 'DEMO' : ''].filter(Boolean).join(' · ');
+/** ista meritev = isti vodnik in isto ime (taka se prepiše) */
+const sameSlot = (a: Measurement, label: string, name: string) => !a.fromArchive && a.label === label && (a.name ?? '') === name;
+
+/** okno prikaza na kartici Senzor (s); daljše pokaže upočasnjeno obliko (stroboskopski učinek) */
+const SENSOR_WINDOWS = [3, 10, 30];
+const SENSOR_WIN_KEY = 'sensorWin';
+const SENSOR_EVERY_KEY = 'sensorEvery';
+const ZOOMS = [1, 2, 5, 10, 20, 50, 100];
+const DURATIONS = [5, 10, 15, 30, 60];
+const LANG_KEY = 'lang';
+const SAVED_KEY = 'savedMeasurements.v1';
+const ADV_KEY = 'advanced';
+const SCALE_KEY = 'yScale.v1';
+const STREAM_KEY = 'streamDots.v2';
+const ROTCOMP_KEY = 'rotComp';
+/** senzor gibanja: interval (ms); ~30 Hz zadošča za gibe roke in malo obremeni telefon */
+const MOTION_MS = 33;
+/** gibanje v časovnem oknu vzorcev (z malo roba) */
+const motionFor = (motion: MotionSample[], samples: Sample[]): MotionSample[] | undefined => {
+  if (!samples.length || !motion.length) return undefined;
+  const a = samples[0].t - 0.5, b = samples[samples.length - 1].t + 0.5;
+  const out = motion.filter((m) => m.t >= a && m.t <= b);
+  return out.length >= 10 ? out : undefined;
+};
+/** koliko sekund novih vzorcev kaže tekoči izris */
+const STREAM_SECONDS = 2;
+type ScaleSet = { trend: YScale; harm: YScale; spec: YScale };
+const SCALE_DEF: ScaleSet = { trend: 'lin', harm: 'lin', spec: 'log' };
+
+/** majhno stikalo Lin / Log za navpično os grafa */
+function LinLog({ value, onChange, label }: { value: YScale; onChange: (v: YScale) => void; label: string }) {
   return (
-    <View style={styles.container}>
-      <Text>Open up App.tsx to start working on your app!</Text>
-      <StatusBar style="auto" />
+    <View style={st.linLogRow}>
+      <Text style={st.dim}>{label}</Text>
+      <View style={[st.seg, { padding: 2 }]}>
+        {(['lin', 'log'] as YScale[]).map((o) => (
+          <Pressable key={o} onPress={() => onChange(o)} style={[st.linLogItem, o === value && st.segOn]}>
+            <Text style={[st.segText, { fontSize: 13 }, o === value && st.segTextOn]}>{o === 'lin' ? 'Lin' : 'Log'}</Text>
+          </Pressable>
+        ))}
+      </View>
+    </View>
+  );
+}
+const THEME_KEY = 'theme';
+const APP_VERSION = '1.0.0';
+// oznaka objave (EAS Update): po vsaki objavi se poveča, da se na telefonu vidi, ali je naložena zadnja
+const BUILD = 'b59';
+const ICNIRP_URL = 'https://www.icnirp.org/cms/upload/publications/ICNIRPLFgdl.pdf';
+const ALIAS_URL = 'https://en.wikipedia.org/wiki/Aliasing';
+const EU_URL = 'https://eur-lex.europa.eu/eli/dir/2013/35/oj';
+type Theme = 'dark' | 'light';
+const LOGO = {
+  dark: require('./assets/intogrid-logo-white.png'),
+  light: require('./assets/intogrid-logo-dark.png'),
+};
+const LIVE_ID = -1;
+
+function Seg<T extends string | number>({ options, value, onChange, labels }: {
+  options: T[]; value: T; onChange: (v: T) => void; labels?: (v: T) => string;
+}) {
+  return (
+    <View style={st.seg}>
+      {options.map((o) => (
+        <Pressable key={String(o)} onPress={() => onChange(o)} style={[st.segItem, o === value && st.segOn]}>
+          <Text style={[st.segText, o === value && st.segTextOn]}>{labels ? labels(o) : String(o)}</Text>
+        </Pressable>
+      ))}
     </View>
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#fff',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+function Card({ title, right, children }: { title: string; right?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <View style={st.card}>
+      <View style={st.cardHead}>
+        <Text style={st.cardTitle}>{title}</Text>
+        {right}
+      </View>
+      {children}
+    </View>
+  );
+}
+
+function Metric({ label, value, unit, big }: { label: string; value: string; unit?: string; big?: boolean }) {
+  return (
+    <View style={[st.metric, big && st.metricBig]}>
+      <Text style={st.metricLabel}>{label}</Text>
+      <Text style={[st.metricValue, big && st.metricValueBig]}>
+        {value}
+        {unit ? <Text style={st.metricUnit}> {unit}</Text> : null}
+      </Text>
+    </View>
+  );
+}
+
+function Btn({ title, onPress, kind = 'primary', disabled }: { title: string; onPress: () => void; kind?: 'primary' | 'ghost' | 'danger'; disabled?: boolean }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      style={({ pressed }) => [st.btn, kind === 'ghost' && st.btnGhost, kind === 'danger' && st.btnDanger, (pressed || disabled) && { opacity: 0.55 }]}
+    >
+      <Text style={[st.btnText, kind !== 'primary' && { color: kind === 'danger' ? C.danger : C.text }]}>{title}</Text>
+    </Pressable>
+  );
+}
+
+function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (l: Lang) => void; theme: Theme; setTheme: (t: Theme) => void }) {
+  useKeepAwake();
+  const { t, fmt } = useI18n();
+  const { width } = useWindowDimensions();
+  const chartW = Math.min(width, 700) - 32 - 28;
+  const GAP = 8;
+  const colW = Math.floor((chartW - 2 * GAP) / 3);
+
+  // prevod sporočila iz izračuna (števila v pravem zapisu)
+  const msgText = (m: Msg) => {
+    const p: Record<string, string> = {};
+    for (const [k, v] of Object.entries(m.p ?? {})) p[k] = Number.isInteger(v) ? String(v) : fmt(v, 1);
+    return t(m.key, p);
+  };
+
+  const [available, setAvailable] = useState<boolean | null>(null);
+  const [live, setLive] = useState<Sample[]>([]);
+  // zaporedna številka prvega vzorca v `live` (da je izbira »vsak drugi« stabilna, ko okno drsi)
+  const [liveBase, setLiveBase] = useState(0);
+  const [phase, setPhase] = useState<PhaseLabel>('L1');
+  const [duration, setDuration] = useState(5);
+  // sprotni izračun nad zadnjimi `duration` sekundami
+  const [liveMode, setLiveMode] = useState(false);
+  const [viewLive, setViewLive] = useState(true);
+  const [liveMeas, setLiveMeas] = useState<Measurement | null>(null);
+  const [liveAxis, setLiveAxis] = useState<AxisChoice>('auto');
+  const [liveFill, setLiveFill] = useState(0);
+  const [freqMode, setFreqMode] = useState<FreqMode>('auto');
+  const [customFreq, setCustomFreq] = useState('');
+  const customHz = parseFloat(customFreq.replace(',', '.'));
+  const customOk = Number.isFinite(customHz) && customHz >= 1 && customHz <= 2000;
+  const nominal = freqMode === 'p' ? (customOk ? customHz : 50) : freqMode === 'auto' || freqMode === 'vfd' ? 50 : freqMode;
+  // pri "Samodejno" analiza sama izbere med znanimi frekvencami
+  const nomArg: Nom = freqMode === 'auto' ? AUTO_FREQS : freqMode === 'vfd' ? VFD_RANGE : nominal;
+  const [recProgress, setRecProgress] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [measurements, setMeasurements] = useState<Measurement[]>([]);
+  const [measName, setMeasName] = useState('');
+  const [scales, setScales] = useState<ScaleSet>(SCALE_DEF);
+  const [sensorWin, setSensorWinState] = useState(3);
+  const sensorWinRef = useRef(3);
+  const setSensorWin = (v: number) => { sensorWinRef.current = v; setSensorWinState(v); AsyncStorage.setItem(SENSOR_WIN_KEY, String(v)).catch(() => {}); };
+  // risanje le vsakega drugega vzorca: pri ~100 Hz in 50 Hz toku se pokaže upočasnjena oblika
+  const [sensorEvery, setSensorEveryState] = useState(1);
+  const setSensorEvery = (v: number) => { setSensorEveryState(v); AsyncStorage.setItem(SENSOR_EVERY_KEY, String(v)).catch(() => {}); };
+  const [streamOn, setStreamOnState] = useState(false);
+  // kompenzacija vrtenja telefona (napredno)
+  const [rotComp, setRotCompState] = useState(false);
+  const rotCompRef = useRef(false);
+  const setRotComp = (on: boolean) => { rotCompRef.current = on; setRotCompState(on); AsyncStorage.setItem(ROTCOMP_KEY, on ? '1' : '0').catch(() => {}); };
+  const setStreamOn = (on: boolean) => { setStreamOnState(on); AsyncStorage.setItem(STREAM_KEY, on ? '1' : '0').catch(() => {}); };
+  const setScale = (k: keyof ScaleSet, v: YScale) => setScales((prev) => {
+    const next = { ...prev, [k]: v };
+    AsyncStorage.setItem(SCALE_KEY, JSON.stringify(next)).catch(() => {});
+    return next;
+  });
+  const [archive, setArchive] = useState<ArchiveEntry[]>([]);
+  const [archOpen, setArchOpen] = useState(false);
+  const [archQuery, setArchQuery] = useState('');
+  const [archBusy, setArchBusy] = useState(false);
+  useEffect(() => { loadIndex().then(setArchive).catch(() => {}); }, []);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [harmCount, setHarmCount] = useState(10);
+  const [lockedY, setLockedY] = useState<number | null>(null);
+  // povprečna oblika žive meritve (ostane na grafu, živi podatki čez)
+  const [avgOn, setAvgOn] = useState(false);
+  const [avg, setAvg] = useState<{ w: number[]; n: number } | null>(null);
+  // shranjena krivulja (referenca), ostane na grafu, dokler je ne izbrišeš
+  const [refTrace, setRefTrace] = useState<number[] | null>(null);
+  const [refAvg, setRefAvg] = useState<number[] | null>(null);
+  // trend sprotne meritve (zadnjih 10 min)
+  const [trend, setTrend] = useState<TrendPoint[]>([]);
+  // razdalja do vodnika za oceno toka (cm, besedilo iz polja)
+  const [distText, setDistText] = useState('');
+  const [adv, setAdvState] = useState(false);
+  useEffect(() => {
+    AsyncStorage.getItem(ROTCOMP_KEY).then((v) => { if (v === '1') { rotCompRef.current = true; setRotCompState(true); } }).catch(() => {});
+    AsyncStorage.getItem(STREAM_KEY).then((v) => { setStreamOnState(v === '1'); }).catch(() => {});
+    AsyncStorage.getItem(SCALE_KEY).then((v) => { if (v) setScales({ ...SCALE_DEF, ...(JSON.parse(v) as Partial<ScaleSet>) }); }).catch(() => {});
+    AsyncStorage.getItem(ADV_KEY).then((v) => {
+      if (v !== '1') return;
+      setAdvState(true);
+      AsyncStorage.getItem(SENSOR_EVERY_KEY).then((e) => { if (e === '2') setSensorEveryState(2); }).catch(() => {});
+      AsyncStorage.getItem(SENSOR_WIN_KEY).then((w) => { const n = Number(w); if (SENSOR_WINDOWS.includes(n)) { sensorWinRef.current = n; setSensorWinState(n); } }).catch(() => {});
+    }).catch(() => {});
+  }, []);
+  // obvestilo, kaj se je ponastavilo ob prehodu v osnovni način (izgine samo)
+  const [resetNote, setResetNote] = useState<string | null>(null);
+  const noteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const setAdv = (on: boolean) => {
+    setAdvState(on);
+    AsyncStorage.setItem(ADV_KEY, on ? '1' : '0').catch(() => {});
+    if (noteTimer.current) clearTimeout(noteTimer.current);
+    setResetNote(null);
+    if (!on) {
+      const items: string[] = [];
+      if (lockedY != null) items.push(t('rsAxis'));
+      if (freqMode === 'vfd' || freqMode === 'p') items.push(t('rsFreq'));
+      if (['1', '2', '3', '4'].includes(phase)) items.push(t('rsPlace'));
+      if (randomSampling) items.push(t('rsSampling'));
+      if (zoomIdx !== 0 || liveOffset != null) items.push(t('rsZoom'));
+      if (avgOn || refTrace || refAvg) items.push(t('rsTraces'));
+      if (rotComp) items.push(t('rsRotComp'));
+      if (sensorWin !== 3 || sensorEvery !== 1) items.push(t('rsSensorView'));
+      if (items.length) {
+        setResetNote(t('rsNote', { list: items.join('; ') }));
+        noteTimer.current = setTimeout(() => setResetNote(null), 8000);
+      }
+      // naprednih izbir v osnovnem načinu ni: vrni privzete
+      if (freqMode === 'vfd' || freqMode === 'p') setFreqMode('auto');
+      if (['1', '2', '3', '4'].includes(phase)) setPhase('L1');
+      setRandomSampling(false);
+      setZoomIdx(0); setLiveOffset(null);
+      setAvgOn(false); setAvg(null); setRefTrace(null); setRefAvg(null); setLockedY(null);
+      if (rotComp) setRotComp(false);
+      if (sensorWin !== 3) setSensorWin(3);
+      if (sensorEvery !== 1) setSensorEvery(1);
+    }
+  };
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [expOpen, setExpOpen] = useState(false);
+  const [aliasOpen, setAliasOpen] = useState(false);
+  // ozadje: meritev brez merjenega vodnika (lastni šum telefona + polje okolice)
+  const [bg, setBg] = useState<{ samples: Sample[]; level: number } | null>(null);
+  const [barCount, setBarCount] = useState(20);
+  // prikaz senzorja v živo
+  const [showAxes, setShowAxes] = useState<Record<LiveAxis, boolean>>({ a: true, x: false, y: false, z: false });
+  const [zoomIdx, setZoomIdx] = useState(0);
+  const [liveOffset, setLiveOffset] = useState<number | null>(null);
+  const onlyAxis = LIVE_AXES.filter((a) => showAxes[a]);
+  const singleAxis = onlyAxis.length === 1 ? onlyAxis[0] : null;
+  const zoom = ZOOMS[zoomIdx];
+  // klik na os prikaže samo to os; relativna ničla ostane le, če je bila ta os že edina prikazana
+  const toggleAxis = (a: LiveAxis) => {
+    if (singleAxis !== a) setLiveOffset(null);
+    setShowAxes({ a: false, x: false, y: false, z: false, [a]: true });
+  };
+  const showAllAxes = () => {
+    setLiveOffset(null);
+    setShowAxes({ a: false, x: true, y: true, z: true });
+  };
+  const allShown = showAxes.x && showAxes.y && showAxes.z;
+  const centerAxis = () => {
+    if (liveOffset != null) { setLiveOffset(null); return; }
+    if (!singleAxis || !live.length) return;
+    let s = 0;
+    for (let i = 0; i < live.length; i++) s += liveValue(singleAxis, i);
+    setLiveOffset(s / live.length);
+  };
+
+  const liveRef = useRef<Sample[]>([]);
+  const liveTotalRef = useRef(0);
+  const anaRef = useRef<Sample[]>([]);
+  const motionRef = useRef<MotionSample[]>([]);
+  const liveModeRef = useRef(false);
+  const recRef = useRef<{ samples: Sample[]; start: number | null; duration: number; label: string; name: string; nominal: Nom; done: boolean } | null>(null);
+  const idRef = useRef(1);
+
+  // shranjene meritve ostanejo v telefonu tudi po zaprtju aplikacije;
+  // shrani se surove vzorce, analiza se ob nalaganju ponovi
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    AsyncStorage.getItem(SAVED_KEY)
+      .then((v) => {
+        if (!v) return;
+        const arr = JSON.parse(v) as Omit<Measurement, 'result'>[];
+        if (!Array.isArray(arr)) return;
+        const ms: Measurement[] = arr
+          .filter((m) => m && Array.isArray(m.samples) && m.samples.length)
+          .map((m) => ({ ...m, result: analyzeWithMotion(m.samples, m.motion, m.axis, m.nominal, rotCompRef.current) }));
+        idRef.current = Math.max(idRef.current, ...ms.map((m) => m.id + 1));
+        setMeasurements((prev) => (prev.length ? prev : ms));
+      })
+      .catch(() => {})
+      .finally(() => setLoaded(true));
+  }, []);
+  useEffect(() => {
+    if (!loaded) return;
+    const data = measurements.map(({ result: _r, ...m }) => m);
+    AsyncStorage.setItem(SAVED_KEY, JSON.stringify(data)).catch(() => {});
+  }, [measurements, loaded]);
+
+  const rcFirst = useRef(true);
+  useEffect(() => {
+    if (rcFirst.current) { rcFirst.current = false; return; }
+    setMeasurements((prev) => prev.map((m) => (m.motion ? { ...m, result: analyzeWithMotion(m.samples, m.motion, m.axis, m.nominal, rotComp) } : m)));
+  }, [rotComp]);
+
+  const addMeasurement = useCallback((samples: Sample[], label: string, nom: Nom, demo: boolean, name: string, motion?: MotionSample[]) => {
+    setBusy(true);
+    setTimeout(() => {
+      const result = analyzeWithMotion(samples, motion, 'auto', nom, rotCompRef.current);
+      const ts = Date.now();
+      const m: Measurement = { id: idRef.current++, label, samples, axis: 'auto', nominal: nom, result, demo, ts, ...(name ? { name } : {}), ...(motion ? { motion } : {}) };
+      if (!demo) {
+        archiveAdd({ ts, label, ...(name ? { name } : {}), axis: 'auto', nominal: nom, ...(result.ok ? { thd: result.thdF, f: result.frequency, rms: result.rms } : {}) }, samples, motion)
+          .then(setArchive).catch(() => {});
+      }
+      setMeasurements((prev) => [...prev.filter((p) => !sameSlot(p, label, name)), m]);
+      setSelectedId(m.id);
+      setViewLive(false);
+      setBusy(false);
+    }, 30);
+  }, []);
+
+  const finishRecording = useCallback(() => {
+    const r = recRef.current;
+    recRef.current = null;
+    setRecProgress(null);
+    if (!r || r.samples.length < 10) return;
+    addMeasurement(r.samples, r.label, r.nominal, false, r.name, motionFor(motionRef.current, r.samples));
+  }, [addMeasurement]);
+
+  // naključno vzorčenje: interval senzorja se stalno naključno spreminja (eksperimentalno;
+  // iOS ga ne upošteva nujno natančno, zato se uporabljajo dejanski časovni žigi vzorcev)
+  const [randomSampling, setRandomSampling] = useState(false);
+  useEffect(() => {
+    if (!available) return;
+    const ios = Platform.OS === 'ios';
+    if (!randomSampling) {
+      MagnetometerUncalibrated.setUpdateInterval(ios ? 0.001 : 5);
+      return;
+    }
+    const tick = () => {
+      const ms = 8 + Math.random() * 8; // 8–16 ms
+      MagnetometerUncalibrated.setUpdateInterval(ios ? ms / 1000 : ms);
+    };
+    tick();
+    const id = setInterval(tick, 37);
+    return () => clearInterval(id);
+  }, [randomSampling, available]);
+
+  // senzor
+  useEffect(() => {
+    let sub: { remove: () => void } | null = null;
+    let msub: { remove: () => void } | null = null;
+    let cancelled = false;
+    // gibanje telefona (giroskop + pospeškometer) za opozorila in kompenzacijo vrtenja
+    if (Platform.OS !== 'web') {
+      DeviceMotion.isAvailableAsync()
+        .then((okM) => {
+          if (!okM || cancelled) return;
+          DeviceMotion.setUpdateInterval(MOTION_MS);
+          const ios = Platform.OS === 'ios';
+          const k = Math.PI / 180;
+          msub = DeviceMotion.addListener((d) => {
+            const r = d.rotationRate;
+            if (!r) return;
+            const acc = d.acceleration;
+            const mb = motionRef.current;
+            // iOS: alpha = z, beta = y, gamma = x (°/s); Android: alpha = x, beta = y, gamma = z
+            mb.push({
+              t: r.timestamp,
+              wx: (ios ? r.gamma : r.alpha) * k,
+              wy: r.beta * k,
+              wz: (ios ? r.alpha : r.gamma) * k,
+              a: acc ? Math.hypot(acc.x, acc.y, acc.z) : 0,
+            });
+            if (mb.length > 5000) mb.splice(0, mb.length - 4000);
+          });
+        })
+        .catch(() => {});
+    }
+    MagnetometerUncalibrated.isAvailableAsync()
+      .then((ok) => {
+        if (cancelled) return;
+        setAvailable(ok);
+        if (!ok) return;
+        // ob zagonu takoj začni sprotno merjenje
+        anaRef.current = [];
+        liveModeRef.current = true;
+        setLiveMode(true);
+        setViewLive(true);
+        // Expo na iOS ta interval podaja neposredno v sekundah: 0.001 = "čim hitreje".
+        MagnetometerUncalibrated.setUpdateInterval(Platform.OS === 'ios' ? 0.001 : 5);
+        sub = MagnetometerUncalibrated.addListener((m) => {
+          const s: Sample = { t: m.timestamp, x: m.x, y: m.y, z: m.z };
+          const buf = liveRef.current;
+          buf.push(s);
+          liveTotalRef.current++;
+          if (buf.length > 7000) buf.splice(0, buf.length - 6000);
+          if (liveModeRef.current) {
+            const a = anaRef.current;
+            a.push(s);
+            if (a.length > 12000) a.splice(0, a.length - 9000);
+          }
+          const r = recRef.current;
+          if (r && !r.done) {
+            if (r.start === null) r.start = s.t;
+            r.samples.push(s);
+            if (s.t - r.start >= r.duration) {
+              r.done = true;
+              setTimeout(finishRecording, 0);
+            }
+          }
+        });
+      })
+      .catch(() => setAvailable(false));
+    let lastLive = 0;
+    const timer = setInterval(() => {
+      const buf = liveRef.current;
+      const win = sensorWinRef.current;
+      // daljše okno: več točk, zato redkeje osvežimo
+      const every = win <= 3 ? 0 : win <= 10 ? 230 : 470;
+      const now = Date.now();
+      if (buf.length && now - lastLive >= every) {
+        lastLive = now;
+        const tEnd = buf[buf.length - 1].t;
+        let i = buf.length - 1;
+        while (i > 0 && tEnd - buf[i - 1].t <= win) i--;
+        setLive(buf.slice(i));
+        setLiveBase(liveTotalRef.current - buf.length + i);
+      }
+      const r = recRef.current;
+      if (r && r.start !== null && r.samples.length) setRecProgress((r.samples[r.samples.length - 1].t - r.start) / r.duration);
+    }, 120);
+    return () => {
+      cancelled = true;
+      sub?.remove();
+      msub?.remove();
+      clearInterval(timer);
+    };
+  }, [finishRecording]);
+
+  // sprotni izračun: ponavlja se, dokler je vklopljen; interval se prilagodi trajanju izračuna
+  useEffect(() => {
+    if (!liveMode) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      if (stopped) return;
+      const t0 = Date.now();
+      const a = anaRef.current;
+      if (a.length > 1) {
+        const tEnd = a[a.length - 1].t;
+        let i = a.length - 1;
+        while (i > 0 && tEnd - a[i - 1].t <= duration) i--;
+        const samples = a.slice(i);
+        const span = tEnd - samples[0].t;
+        setLiveFill(Math.min(1, span / duration));
+        if (span >= 3 && samples.length >= 200) {
+          const motion = motionFor(motionRef.current, samples);
+          const result = analyzeWithMotion(samples, motion, liveAxis, nomArg, rotCompRef.current);
+          setLiveMeas({ id: LIVE_ID, label: '', samples, axis: liveAxis, nominal: nomArg, result, demo: false, ...(motion ? { motion } : {}) });
+          if (result.ok) {
+            const now = Date.now() / 1000;
+            setTrend((prev) => [...prev.filter((q) => now - q.t <= 600), { t: now, thd: result.thdF, rms: result.rms }]);
+          }
+        }
+      }
+      timer = setTimeout(tick, Math.max(1500, (Date.now() - t0) * 2));
+    };
+    timer = setTimeout(tick, 300);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [liveMode, duration, nomArg, liveAxis, rotComp]);
+
+  const toggleLive = () => {
+    if (liveMode) {
+      liveModeRef.current = false;
+      setLiveMode(false);
+      return;
+    }
+    anaRef.current = [];
+    setLiveMeas(null);
+    setLiveFill(0);
+    liveModeRef.current = true;
+    setLiveMode(true);
+    setViewLive(true);
+  };
+  const clearLive = () => { anaRef.current = []; setLiveMeas(null); setLiveFill(0); setAvg(null); setTrend([]); };
+
+  useEffect(() => {
+    const r = liveMeas?.result;
+    if (!avgOn || !r || !r.ok) return;
+    const w = r.waveform;
+    setAvg((a) => (!a || a.w.length !== w.length
+      ? { w: [...w], n: 1 }
+      : { w: a.w.map((v, i) => (v * a.n + w[i]) / (a.n + 1)), n: a.n + 1 }));
+  }, [liveMeas, avgOn]);
+  const saveLive = () => {
+    if (!liveMeas) return;
+    const name = measName.trim();
+    const ts = Date.now();
+    const m: Measurement = { ...liveMeas, id: idRef.current++, label: phase, ts, ...(name ? { name } : {}) };
+    const r = liveMeas.result;
+    archiveAdd({ ts, label: phase, ...(name ? { name } : {}), axis: liveMeas.axis, nominal: liveMeas.nominal, ...(r.ok ? { thd: r.thdF, f: r.frequency, rms: r.rms } : {}) }, liveMeas.samples, liveMeas.motion)
+      .then(setArchive).catch(() => {});
+    setMeasurements((prev) => [...prev.filter((p) => !sameSlot(p, phase, name)), m]);
+    // naslednji vodnik začne s praznim oknom; izbira se pomakne na naslednji vodnik/mesto
+    clearLive();
+    const order: PhaseLabel[][] = [['L1', 'L2', 'L3', 'N'], ['1', '2', '3', '4']];
+    const grp = order.find((g) => g.includes(phase));
+    if (grp) { const i = grp.indexOf(phase); if (i < grp.length - 1) setPhase(grp[i + 1]); }
+  };
+
+  // samodejna smer: projekcija na smer največjega izmeničnega polja (predznak ostane stabilen)
+  const prevDirRef = useRef<[number, number, number] | null>(null);
+  const liveAuto = useMemo(() => {
+    if (live.length < 20) return [] as number[];
+    let d = dominantDirection(live);
+    const pd = prevDirRef.current;
+    if (pd && d[0] * pd[0] + d[1] * pd[1] + d[2] * pd[2] < 0) d = [-d[0], -d[1], -d[2]];
+    prevDirRef.current = d;
+    return live.map((q) => d[0] * q.x + d[1] * q.y + d[2] * q.z);
+  }, [live]);
+  // kaj se nariše na kartici Senzor (vsi ali vsak drugi vzorec)
+  const plotLive = useMemo(() => {
+    if (sensorEvery < 2) return { s: live, a: liveAuto };
+    const s: Sample[] = [], a: number[] = [];
+    for (let i = 0; i < live.length; i++) {
+      if ((liveBase + i) % 2) continue;
+      s.push(live[i]);
+      if (liveAuto.length === live.length) a.push(liveAuto[i]);
+    }
+    return { s, a };
+  }, [live, liveAuto, liveBase, sensorEvery]);
+  function liveValue(a: LiveAxis, i: number) { return a === 'a' ? liveAuto[i] ?? NaN : live[i][a]; }
+
+  // prevladujoča os samodejne smeri (za izpis)
+  const pd = prevDirRef.current;
+  const autoAxisName = pd && liveAuto.length
+    ? (['X', 'Y', 'Z'] as const)[[0, 1, 2].reduce((bi, i) => (Math.abs(pd[i]) > Math.abs(pd[bi]) ? i : bi), 0)]
+    : '';
+  const axisChip = (a: LiveAxis) => {
+    const last = live.length ? liveValue(a, live.length - 1) : NaN;
+    const rel = liveOffset != null && singleAxis === a;
+    const val = rel ? last - (liveOffset as number) : last;
+    return (
+      <Pressable
+        key={a}
+        onPress={() => toggleAxis(a)}
+        style={[st.axisChip, { width: a === 'a' ? 2 * colW + GAP : colW }, showAxes[a] ? { borderColor: liveColor(a) } : [st.axisChipOff, { borderColor: liveColor(a) + '55' }]]}
+      >
+        <Text numberOfLines={1} style={[st.axisChipText, { color: showAxes[a] ? liveColor(a) : C.dim }]}>
+          {a === 'a' ? `${t('auto')}${autoAxisName ? ` (${autoAxisName})` : ''}` : a.toUpperCase()} {live.length ? `${rel && val > 0 ? '+' : ''}${fmt(val, rel ? 1 : 0)}` : ''}
+        </Text>
+      </Pressable>
+    );
+  };
+
+  const liveRate = useMemo(() => {
+    if (live.length < 10) return 0;
+    return (live.length - 1) / (live[live.length - 1].t - live[0].t);
+  }, [live]);
+
+  const start = () => {
+    recRef.current = { samples: [], start: null, duration, label: phase, name: measName.trim(), nominal: nomArg, done: false };
+    setRecProgress(0);
+  };
+  const cancel = () => { recRef.current = null; setRecProgress(null); };
+  const demo = () => {
+    const idx = phase === 'L2' ? 1 : phase === 'L3' ? 2 : 0;
+    if (liveMode) { liveModeRef.current = false; setLiveMode(false); }
+    const variants = [
+      { fundamental: 250, seed: 11 },
+      { fundamental: 180, seed: 22, harmonics: [{ n: 3, pct: 35, phaseDeg: 175 }, { n: 5, pct: 18, phaseDeg: -10 }, { n: 7, pct: 7, phaseDeg: 165 }, { n: 9, pct: 3, phaseDeg: -20 }] },
+      { fundamental: 320, seed: 33, harmonics: [{ n: 5, pct: 9, phaseDeg: 20 }, { n: 7, pct: 5, phaseDeg: -40 }, { n: 11, pct: 2.5, phaseDeg: 10 }, { n: 13, pct: 1.8, phaseDeg: -60 }] },
+    ];
+    addMeasurement(demoSamples({ duration, mains: nominal * 1.00024, ...variants[idx] }), phase, nomArg, true, measName.trim());
+  };
+
+  const saved = measurements.find((m) => m.id === selectedId);
+  const showingLive = !!liveMeas && (viewLive || !saved);
+  const selected = showingLive ? liveMeas : saved;
+  const labelOf = (m: Measurement) => (m.id === LIVE_ID ? t('live') : measLabel(m));
+
+  const setAxis = (axis: AxisChoice) => {
+    if (!selected) return;
+    if (showingLive) {
+      setLiveAxis(axis);
+      setLiveMeas((m) => (m ? { ...m, axis } : m));
+      return;
+    }
+    setBusy(true);
+    setTimeout(() => {
+      const result = analyzeWithMotion(selected.samples, selected.motion, axis, selected.nominal, rotComp);
+      setMeasurements((prev) => prev.map((m) => (m.id === selected.id ? { ...m, axis, result } : m)));
+      setBusy(false);
+    }, 30);
+  };
+
+  const remove = (id: number) => setMeasurements((prev) => prev.filter((m) => m.id !== id));
+
+  // če obstajajo shranjene meritve, se pošljejo vse; sicer trenutna (živa) meritev
+  const shareCsv = async (m: Measurement | null): Promise<boolean> => {
+    try {
+      if (measurements.length) {
+        const items = measurements.map((x) => ({ label: labelOf(x), samples: x.samples, result: x.result }));
+        const r = await Share.share({ title: `Magnetometer ${items.map((x) => x.label).join(', ')}`, message: buildCsvMulti(items) });
+        return r.action === Share.sharedAction;
+      }
+      if (!m) return false;
+      const r = await Share.share({ title: `Magnetometer ${labelOf(m)}`, message: buildCsv(labelOf(m), m.samples, m.result) });
+      return r.action === Share.sharedAction;
+    } catch {
+      return false;
+    }
+  };
+
+  // --- PDF poročilo
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const makePdf = async (items: ReportItem[]) => {
+    if (!items.length) return;
+    setPdfBusy(true);
+    try {
+      const html = buildReportHtml(items, lang, msgText, `v${APP_VERSION} · ${BUILD}`);
+      if (Platform.OS === 'web') {
+        // samo za razvoj: poročilo v novem zavihku
+        const w = (globalThis as unknown as { open: (u: string) => { document: { write: (h: string) => void; close: () => void } } | null }).open('');
+        if (w) { w.document.write(html); w.document.close(); }
+      } else {
+        const { uri } = await Print.printToFileAsync({ html, width: 595, height: 842, margins: { top: 34, bottom: 34, left: 30, right: 30 } });
+        const nice = await renameForShare(uri, `magnetni-tok-porocilo-${new Date().toISOString().slice(0, 10)}.pdf`);
+        await Share.share({ url: nice, title: t('pdfTitle') });
+      }
+    } catch { Alert.alert(t('pdfError')); }
+    setPdfBusy(false);
+  };
+  // če obstajajo shranjene meritve, poročilo zajame vse; sicer trenutno
+  const sharePdf = (m: Measurement | null) => {
+    const list = measurements.length ? measurements : m ? [m] : [];
+    makePdf(list.map((x) => ({ label: labelOf(x), ts: x.ts ?? (x.id === LIVE_ID ? Date.now() : undefined), demo: x.demo, result: x.result })));
+  };
+
+  // --- arhiv
+  const archOpenEntry = async (e: ArchiveEntry) => {
+    const samples = await archiveSamples(e.id);
+    if (!samples) { Alert.alert(t('archMissing')); return; }
+    const motion = await archiveMotion(e.id);
+    const m: Measurement = {
+      id: idRef.current++, label: e.label, samples, axis: e.axis, nominal: e.nominal,
+      result: analyzeWithMotion(samples, motion, e.axis, e.nominal, rotComp), demo: false, ts: e.ts, fromArchive: e.id, ...(e.name ? { name: e.name } : {}),
+      ...(motion ? { motion } : {}),
+    };
+    setMeasurements((prev) => [...prev.filter((x) => x.fromArchive !== e.id), m]);
+    setSelectedId(m.id);
+    setViewLive(false);
+    setArchOpen(false);
+  };
+  const archEntryLabel = (e: ArchiveEntry) => [e.label, e.name].filter(Boolean).join(' · ');
+  const archShareCsv = async (list: ArchiveEntry[]) => {
+    if (!list.length) return;
+    setArchBusy(true);
+    try {
+      const items: { label: string; samples: Sample[]; result: AnalysisOutput }[] = [];
+      for (const e of list) {
+        const smp = await archiveSamples(e.id);
+        if (smp) items.push({ label: `${archEntryLabel(e)} · ${fmtDateTime(e.ts)}`, samples: smp, result: analyzeWithMotion(smp, await archiveMotion(e.id), e.axis, e.nominal, rotComp) });
+      }
+      const text = items.length === 1 ? buildCsv(items[0].label, items[0].samples, items[0].result) : buildCsvMulti(items);
+      const uri = await writeShareFile(`magnetni-tok-${new Date().toISOString().slice(0, 10)}.csv`, text);
+      await Share.share(uri ? { url: uri, title: 'Magnetni tok CSV' } : { message: text });
+    } catch { Alert.alert(t('archError')); }
+    setArchBusy(false);
+  };
+  const archPdf = async (list: ArchiveEntry[]) => {
+    if (!list.length) return;
+    setArchBusy(true);
+    const items: ReportItem[] = [];
+    for (const e of list) {
+      const smp = await archiveSamples(e.id);
+      if (smp) items.push({ label: archEntryLabel(e), ts: e.ts, demo: false, result: analyzeWithMotion(smp, await archiveMotion(e.id), e.axis, e.nominal, rotComp) });
+    }
+    setArchBusy(false);
+    await makePdf(items);
+  };
+  const archBackup = async () => {
+    setArchBusy(true);
+    try {
+      const b = await buildBackup();
+      const uri = await writeShareFile(`magnetni-tok-arhiv-${new Date().toISOString().slice(0, 10)}.json`, b.text);
+      if (uri) await Share.share({ url: uri, title: t('archBackup') });
+      else Alert.alert(t('archPhoneOnly'));
+    } catch { Alert.alert(t('archError')); }
+    setArchBusy(false);
+  };
+  const archImport = async () => {
+    try {
+      const r = await importBackup();
+      if (!r) return;
+      setArchive(r.list);
+      Alert.alert(t('archImported', { n: r.added }));
+    } catch (err) {
+      Alert.alert(err instanceof Error && err.message === 'web' ? t('archPhoneOnly') : t('archBadFile'));
+    }
+  };
+  const archDelete = (e: ArchiveEntry) => {
+    const go = () => { archiveDelete(e.id).then(setArchive).catch(() => {}); };
+    const msg = t('archDeleteAsk', { m: `${archEntryLabel(e)} (${fmtDateTime(e.ts)})` });
+    if (Platform.OS === 'web') { if (typeof window !== 'undefined' && window.confirm(msg)) go(); return; }
+    Alert.alert(t('archDeleteTitle'), msg, [
+      { text: t('cancel'), style: 'cancel' },
+      { text: t('archDeleteBtn'), style: 'destructive', onPress: go },
+    ]);
+  };
+  const archShown = useMemo(() => {
+    const q = archQuery.trim().toLowerCase();
+    return [...archive]
+      .sort((a, b) => b.ts - a.ts)
+      .filter((e) => !q || `${e.label} ${e.name ?? ''} ${fmtDateTime(e.ts)}`.toLowerCase().includes(q));
+  }, [archive, archQuery]);
+
+  // pred čiščenjem vpraša: izvozi CSV in počisti / počisti brez izvoza / prekliči
+  const askClearSaved = () => {
+    const doClear = () => { setMeasurements([]); setViewLive(true); };
+    const list = measurements.map(labelOf).join(', ');
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.confirm(t('clearAsk', { list }))) doClear();
+      return;
+    }
+    Alert.alert(t('clearTitle'), t('clearAsk', { list }), [
+      { text: t('exportThenClear'), onPress: () => { shareCsv(null).then((sent) => { if (sent) doClear(); }); } },
+      { text: t('clearNoExport'), style: 'destructive', onPress: doClear },
+      { text: t('cancel'), style: 'cancel' },
+    ]);
+  };
+
+  const ok = measurements.filter((m) => m.result.ok);
+  const spec = useMemo(() => {
+    const r = selected?.result;
+    if (!adv || !selected || !r || !r.ok) return null;
+    return computeSpectrum(selected.samples, r.direction, r.frequency, r.maxHarmonic);
+  }, [selected, adv]);
+  // spekter ozadja v isti smeri, prenesen na mrežo spektra meritve
+  const bgAmp = useMemo(() => {
+    const r = selected?.result;
+    if (!spec || !bg || !r || !r.ok) return undefined;
+    const b = computeSpectrum(bg.samples, r.direction, r.frequency, 0);
+    return b ? resampleSpectrum(b.freq, b.amp, spec.freq) : undefined;
+  }, [spec, bg, selected]);
+  const res = selected?.result;
+  const span = Math.max(0.25, nominal * 0.005);
+
+  return (
+    <SafeAreaView style={st.safe} edges={['top', 'left', 'right']}>
+      <StatusBar style={theme === 'dark' ? 'light' : 'dark'} />
+      <ScrollView contentContainerStyle={st.scroll}>
+        <View style={st.headRow}>
+          <Image source={LOGO[theme]} style={st.logo} resizeMode="contain" accessibilityLabel="Intogrid" />
+          <View style={st.headBtns}>
+          <Pressable onPress={() => setInfoOpen(true)} style={st.themeBtn} accessibilityLabel="Info">
+            <Text style={{ fontSize: 15, fontWeight: '700', fontStyle: 'italic', color: C.text }}>i</Text>
+          </Pressable>
+          <Pressable onPress={() => setTheme(theme === 'dark' ? 'light' : 'dark')} style={st.themeBtn} accessibilityLabel="Tema">
+            <Text style={{ fontSize: 15, color: C.text }}>{theme === 'dark' ? '☀' : '☾'}</Text>
+          </Pressable>
+          <View style={st.langSeg}>
+            {(['sl', 'en'] as Lang[]).map((l) => (
+              <Pressable key={l} onPress={() => setLang(l)} style={[st.langItem, lang === l && st.segOn]}>
+                <Text style={[st.segText, { fontSize: 13 }, lang === l && st.segTextOn]}>{l.toUpperCase()}</Text>
+              </Pressable>
+            ))}
+          </View>
+          </View>
+        </View>
+        <Text style={st.h2}>{t('title')}</Text>
+        <Text style={st.sub}>{t('subtitle')}</Text>
+        <View style={{ marginBottom: 14 }}>
+          <Seg options={['basic', 'adv'] as ('basic' | 'adv')[]} value={adv ? 'adv' : 'basic'} onChange={(v) => setAdv(v === 'adv')} labels={(v) => (v === 'adv' ? t('modeAdv') : t('modeBasic'))} />
+          {resetNote && (
+            <Pressable onPress={() => setResetNote(null)} style={st.noteBox}>
+              <Text style={st.noteText}>ⓘ {resetNote}</Text>
+            </Pressable>
+          )}
+        </View>
+
+        <Modal visible={infoOpen} transparent animationType="fade" onRequestClose={() => setInfoOpen(false)} supportedOrientations={['portrait', 'landscape']}>
+          <View style={st.modalBack}>
+            <Pressable style={StyleSheet.absoluteFill} onPress={() => setInfoOpen(false)} />
+            <View style={st.modalCard}>
+              <ScrollView showsVerticalScrollIndicator>
+                <Image source={LOGO[theme]} style={[st.logo, { marginBottom: 6 }]} resizeMode="contain" />
+                <Text style={st.cardTitle}>{t('title')}</Text>
+                <Text style={[st.dim, { marginTop: 2 }]}>{t('infoVersion', { v: APP_VERSION })}</Text>
+                {(['infoAuthor', 'infoPurpose', 'infoMethod', 'infoLimits', 'infoSafety', 'infoPrivacy'] as const).map((k) => (
+                  <View key={k} style={{ marginTop: 14 }}>
+                    <Text style={st.label}>{t(`${k}H`)}</Text>
+                    <Text style={[st.text, { lineHeight: 20 }]}>{t(k)}</Text>
+                  </View>
+                ))}
+                <View style={{ marginTop: 14 }}>
+                  <Text style={st.label}>{t('sourcesH')}</Text>
+                  <Pressable onPress={() => Linking.openURL(ICNIRP_URL)} hitSlop={6}><Text style={st.link}>ICNIRP 2010 – Guidelines for limiting exposure to time-varying electric and magnetic fields (1 Hz – 100 kHz) ↗</Text></Pressable>
+                  <Pressable onPress={() => Linking.openURL(EU_URL)} hitSlop={6} style={{ marginTop: 6 }}><Text style={st.link}>{t('euDirective')} ↗</Text></Pressable>
+                </View>
+                <View style={{ height: 16 }} />
+                <Btn title={t('close')} kind="ghost" onPress={() => setInfoOpen(false)} />
+              </ScrollView>
+            </View>
+          </View>
+        </Modal>
+
+        <Modal visible={archOpen} transparent animationType="fade" onRequestClose={() => setArchOpen(false)} supportedOrientations={['portrait', 'landscape']}>
+          <View style={st.modalBack}>
+            <Pressable style={StyleSheet.absoluteFill} onPress={() => setArchOpen(false)} />
+            <View style={[st.modalCard, { height: '88%' }]}>
+              <View style={[st.row, { justifyContent: 'space-between' }]}>
+                <Text style={st.cardTitle}>{t('archTitle')}</Text>
+                <Pressable onPress={() => setArchOpen(false)} hitSlop={10}><Text style={[st.text, { fontSize: 20 }]}>✕</Text></Pressable>
+              </View>
+              <Text style={[st.dim, { marginTop: 2 }]}>{t('archCount', { n: archive.length })}</Text>
+              <TextInput
+                value={archQuery}
+                onChangeText={setArchQuery}
+                placeholder={t('archSearch')}
+                placeholderTextColor={C.dim}
+                style={[st.nameInput, { marginTop: 10 }]}
+                autoCorrect={false}
+              />
+              <ScrollView style={{ flex: 1, marginTop: 10 }} showsVerticalScrollIndicator keyboardShouldPersistTaps="handled">
+                {archShown.length === 0 && <Text style={st.dim}>{archive.length ? t('archNoMatch') : t('archEmpty')}</Text>}
+                {archShown.map((e) => (
+                  <View key={e.id} style={st.archRow}>
+                    <Text style={st.dim}>{fmtDateTime(e.ts)}</Text>
+                    <Text style={[st.text, { fontWeight: '600', fontSize: 15, marginTop: 2 }]}>{archEntryLabel(e)}</Text>
+                    <Text style={[st.dim, { marginTop: 2 }]}>
+                      {e.f != null ? `${fmt(e.f, 2)} Hz · THD ${fmt(e.thd ?? 0, 1)} % · RMS ${fmt(e.rms ?? 0, 1)} µT` : '–'}
+                    </Text>
+                    <View style={[st.row, { gap: 18, marginTop: 8 }]}>
+                      <Pressable onPress={() => archOpenEntry(e)} hitSlop={6}><Text style={st.archAct}>{t('archOpenBtn')}</Text></Pressable>
+                      <Pressable onPress={() => archShareCsv([e])} hitSlop={6} disabled={archBusy}><Text style={st.archAct}>CSV</Text></Pressable>
+                      <Pressable onPress={() => archPdf([e])} hitSlop={6} disabled={archBusy || pdfBusy}><Text style={st.archAct}>PDF</Text></Pressable>
+                      <View style={{ flex: 1 }} />
+                      <Pressable onPress={() => archDelete(e)} hitSlop={6}><Text style={[st.archAct, { color: C.danger }]}>{t('archDeleteBtn')}</Text></Pressable>
+                    </View>
+                  </View>
+                ))}
+              </ScrollView>
+              <View style={{ marginTop: 10, gap: 8 }}>
+                <Btn
+                  title={archQuery.trim() ? t('archCsvShown', { n: archShown.length }) : t('archCsvAll', { n: archShown.length })}
+                  kind="ghost"
+                  disabled={archBusy || !archShown.length}
+                  onPress={() => archShareCsv(archShown)}
+                />
+                <Btn
+                  title={archQuery.trim() ? t('archPdfShown', { n: archShown.length }) : t('archPdfAll', { n: archShown.length })}
+                  kind="ghost"
+                  disabled={archBusy || pdfBusy || !archShown.length}
+                  onPress={() => archPdf(archShown)}
+                />
+                <View style={[st.row, { gap: 8 }]}>
+                  <View style={{ flex: 1 }}><Btn title={t('archBackup')} kind="ghost" disabled={archBusy || !archive.length} onPress={archBackup} /></View>
+                  <View style={{ flex: 1 }}><Btn title={t('archImport')} kind="ghost" disabled={archBusy} onPress={archImport} /></View>
+                </View>
+                {(archBusy || pdfBusy) && <Text style={[st.dim, { textAlign: 'center' }]}>{t('archWorking')}</Text>}
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        <Card title={t('sensor')} right={<Text style={st.dim}>{liveRate ? `µT · ${fmt(liveRate, 1)} Hz` : 'µT'}</Text>}>
+          {available === false ? (
+            <Text style={st.dim}>{t('noSensor')}</Text>
+          ) : (
+            <>
+              <LivePlot samples={plotLive.s} auto={plotLive.a} width={chartW} height={150} show={showAxes} zoom={zoom} offset={liveOffset} decimalComma={lang === 'sl'} />
+              <View style={[st.liveRow, { flexWrap: 'nowrap', gap: GAP, marginTop: 16 }]}>
+                {(['x', 'y', 'z'] as LiveAxis[]).map(axisChip)}
+              </View>
+              <View style={[st.liveRow, { flexWrap: 'nowrap', gap: GAP }]}>
+                {axisChip('a')}
+                <Pressable onPress={showAllAxes} style={[st.axisChip, { width: colW, alignItems: 'center' }, allShown ? { borderColor: C.text } : [st.axisChipOff, { borderColor: C.text + '55' }]]}>
+                  <Text style={[st.axisChipText, { color: allShown ? C.text : C.dim }]}>{t('showAll')}</Text>
+                </Pressable>
+              </View>
+              {showAxes.a && (
+                <Text style={[st.dim, { marginTop: 4 }]}>{t('autoHint')}{autoAxisName ? ` (${t('mostly', { a: autoAxisName })})` : ''}.</Text>
+              )}
+              {adv && (<>
+              <Text style={st.label}>{t('sensorWin')}</Text>
+              <Seg options={SENSOR_WINDOWS} value={sensorWin} onChange={setSensorWin} labels={(v) => `${v} s`} />
+              <View style={{ height: 6 }} />
+              <Seg options={[1, 2]} value={sensorEvery} onChange={setSensorEvery} labels={(v) => (v === 1 ? t('everyAll') : t('everyTwo'))} />
+              {(sensorWin > 3 || sensorEvery > 1) && <Text style={[st.dim, { marginTop: 4 }]}>{t('sensorWinHint')}</Text>}
+              </>)}
+              {adv && (<>
+              <View style={[st.liveRow, { flexWrap: 'nowrap', gap: GAP }]}>
+                <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Pressable onPress={() => setZoomIdx((i) => Math.max(0, i - 1))} style={[st.zoomBtn, zoomIdx === 0 && { opacity: 0.4 }]}>
+                  <Text style={st.zoomBtnText}>−</Text>
+                </Pressable>
+                <Text style={st.zoomText}>×{zoom}</Text>
+                <Pressable onPress={() => setZoomIdx((i) => Math.min(ZOOMS.length - 1, i + 1))} style={[st.zoomBtn, zoomIdx === ZOOMS.length - 1 && { opacity: 0.4 }]}>
+                  <Text style={st.zoomBtnText}>+</Text>
+                </Pressable>
+                </View>
+                <Pressable
+                  onPress={centerAxis}
+                  disabled={!singleAxis}
+                  style={[st.centerBtn, liveOffset != null && st.centerBtnOn, !singleAxis && { opacity: 0.35 }]}
+                >
+                  <Text style={[st.zoomBtnText, { fontSize: 14 }, liveOffset != null && { color: C.onAccent }]}>
+                    {liveOffset != null ? t('zero', { v: fmt(liveOffset, 1) }) : t('center')}
+                  </Text>
+                </Pressable>
+              </View>
+              <Text style={st.label}>{t('sampling')}</Text>
+              <Seg
+                options={['uniform', 'random'] as ('uniform' | 'random')[]}
+                value={randomSampling ? 'random' : 'uniform'}
+                onChange={(v) => setRandomSampling(v === 'random')}
+                labels={(v) => (v === 'uniform' ? t('samplingUniform') : t('samplingRandom'))}
+              />
+              <Text style={[st.dim, { marginTop: 4 }]}>{t('samplingNote')}</Text>
+              {!singleAxis && (
+                <Text style={[st.dim, { marginTop: 4 }]}>{t('centerHint')}</Text>
+              )}
+              </>)}
+            </>
+          )}
+        </Card>
+
+        <Card title={t('measurement')}>
+          <Text style={st.label}>{t('conductor')}</Text>
+          <Seg options={['L1', 'L2', 'L3', 'N'] as PhaseLabel[]} value={phase} onChange={setPhase} />
+          {/* poljubna merilna mesta, npr. na površini ohišja */}
+          {adv && (<>
+          <View style={{ height: 6 }} />
+          <Seg options={['1', '2', '3', '4'] as PhaseLabel[]} value={phase} onChange={setPhase} />
+          </>)}
+          <Text style={st.label}>{liveMode ? t('window') : t('duration')}</Text>
+          <Seg options={DURATIONS} value={duration} onChange={setDuration} labels={(v) => `${v} s`} />
+          <Text style={st.label}>{t('mainsFreq')}</Text>
+          {/* izbrani gumb »Poljubno« postane vnosno polje */}
+          <View style={st.seg}>
+            {((adv ? ['auto', 50, 60, 'vfd', 'p'] : ['auto', 50, 60]) as FreqMode[]).map((o) => {
+              const on = o === freqMode;
+              if (o === 'p' && on) {
+                return (
+                  <View key="p" style={[st.segItem, st.segOn, st.segInputItem, customFreq !== '' && !customOk && { borderColor: C.danger }]}>
+                    <TextInput
+                      value={customFreq}
+                      onChangeText={setCustomFreq}
+                      keyboardType="decimal-pad"
+                      selectTextOnFocus
+                      autoFocus
+                      style={st.segInput}
+                    />
+                    <Text style={[st.segText, { fontSize: 11 }]}>Hz</Text>
+                  </View>
+                );
+              }
+              return (
+                <Pressable key={String(o)} onPress={() => setFreqMode(o)} style={[st.segItem, on && st.segOn]}>
+                  <Text style={[st.segText, on && st.segTextOn]}>
+                    {o === 'p' ? t('customShort') : o === 'auto' ? (adv ? t('autoShort') : t('auto')) : o === 'vfd' ? t('vfdShort') : `${o}`}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          {freqMode === 'auto' && (
+            <Text style={[st.dim, { marginTop: 4 }]}>
+              {res && res.ok && res.autoDetected
+                ? t('detected', { f: fmt(res.frequency, 2), n: fmt(res.nominal, res.nominal % 1 ? 1 : 0) })
+                : t('choiceAmong', { list: AUTO_FREQS.map((f) => fmt(f, f % 1 ? 1 : 0)).join(', ') })}
+            </Text>
+          )}
+          {freqMode === 'vfd' && (
+            <Text style={[st.dim, { marginTop: 4 }]}>
+              {res && res.ok && res.altFrequency
+                ? t('vfdAlt', { f: fmt(Math.min(res.frequency, res.altFrequency), 2), g: fmt(Math.max(res.frequency, res.altFrequency), 2) })
+                : res && res.ok && res.bandMax
+                ? t('vfdDetected', { f: fmt(res.frequency, 2), a: fmt(VFD_RANGE.lo, 0), b: fmt(res.bandMax, 0) })
+                : t('vfdInfo', { a: fmt(VFD_RANGE.lo, 0) })}
+            </Text>
+          )}
+          {freqMode === 'p' && (
+            <Text style={[st.dim, { marginTop: 4 }]}>
+              {customOk ? t('searching', { a: fmt(nominal - span, 2), b: fmt(nominal + span, 2) }) : t('enterFreq')}
+            </Text>
+          )}
+          <Text style={st.label}>{t('nameLabel')}</Text>
+          <TextInput
+            value={measName}
+            onChangeText={setMeasName}
+            placeholder={t('namePh')}
+            placeholderTextColor={C.dim}
+            style={st.nameInput}
+            maxLength={40}
+            returnKeyType="done"
+          />
+          <View style={{ height: 14 }} />
+          {liveMode ? (
+            <>
+              <View style={st.progress}><View style={[st.progressBar, { width: `${Math.min(100, liveFill * 100)}%` }]} /></View>
+              <Text style={st.dim}>
+                {liveFill < 0.97
+                  ? t('liveFilling', { a: fmt(liveFill * duration, 0), b: duration })
+                  : t('liveFull', { b: duration })}
+                {' '}{t('afterMove')}
+              </Text>
+              {adv && (
+                <>
+                  <View style={{ height: 8 }} />
+                  <Btn
+                    title={bg ? t('bgForget', { v: fmt(bg.level, 2) }) : t('bgSave')}
+                    kind="ghost"
+                    disabled={!bg && !(liveMeas && liveMeas.samples.length >= 100)}
+                    onPress={() => {
+                      if (bg) { setBg(null); return; }
+                      if (!liveMeas) return;
+                      setBg({ samples: liveMeas.samples, level: backgroundLevel(liveMeas.samples) });
+                      clearLive();
+                    }}
+                  />
+                  <Text style={[st.dim, { marginTop: 4 }]}>{bg ? t('bgActive') : t('bgHint')}</Text>
+                </>
+              )}
+              <View style={{ height: 8 }} />
+              <View style={st.row}>
+                <View style={{ flex: 1 }}><Btn title={t('clear')} kind="ghost" onPress={clearLive} /></View>
+                <View style={{ width: 8 }} />
+                <View style={{ flex: 1 }}><Btn title={t('stop')} kind="danger" onPress={toggleLive} /></View>
+              </View>
+            </>
+          ) : recProgress !== null ? (
+            <>
+              <View style={st.progress}><View style={[st.progressBar, { width: `${Math.min(100, recProgress * 100)}%` }]} /></View>
+              <Text style={st.dim}>{t('measuring', { a: fmt(recProgress * duration, 0), b: duration })}</Text>
+              <View style={{ height: 8 }} />
+              <Btn title={t('cancel')} kind="ghost" onPress={cancel} />
+            </>
+          ) : (
+            <View style={st.row}>
+              <View style={{ flex: 1.2 }}><Btn title={t('live')} onPress={toggleLive} disabled={!available || busy || (freqMode === 'p' && !customOk)} /></View>
+              <View style={{ width: 8 }} />
+              <View style={{ flex: 1.2 }}><Btn title={busy ? t('computing') : t('measureN', { d: duration })} kind="ghost" onPress={start} disabled={!available || busy || (freqMode === 'p' && !customOk)} /></View>
+              <View style={{ width: 8 }} />
+              <View style={{ flex: 1 }}><Btn title={t('demo')} kind="ghost" onPress={demo} disabled={busy} /></View>
+            </View>
+          )}
+        </Card>
+
+        {liveMeas && (
+          // trak čez celo širino; stolpci stalne širine, da besedilo ne skače
+          <Pressable onPress={() => setViewLive(true)} style={[st.liveBar, showingLive && st.liveBarOn]}>
+            {(() => {
+              const r = liveMeas.result;
+              const col = showingLive ? C.onAccent : C.text;
+              const cells = [
+                r.ok ? `${fmt(r.frequency, 2)} Hz` : '–',
+                r.ok ? `THD ${fmt(r.thdF, 1)} %` : 'THD –',
+                r.ok ? `CF ${fmt(r.crest, 2)}` : 'CF –',
+              ];
+              return (
+                <>
+                  <Text numberOfLines={1} style={[st.liveBarText, st.liveBarHead, { color: col }]}>{liveMode ? '● ' : '❚❚ '}{t('live')}</Text>
+                  {cells.map((c, i) => (
+                    <Text key={i} numberOfLines={1} style={[st.liveBarText, st.liveBarCell, i === 1 && { flex: 1.25 }, { color: col }]}>{c}</Text>
+                  ))}
+                </>
+              );
+            })()}
+          </Pressable>
+        )}
+
+        {(available !== false || measurements.length > 0 || archive.length > 0) && (
+          <Card
+            title={t('savedTitle')}
+            right={
+              <Pressable onPress={() => setArchOpen(true)} hitSlop={8} style={st.archBtn}>
+                <Text style={st.archBtnText}>{t('archBtn', { n: archive.length })}</Text>
+              </Pressable>
+            }
+          >
+            <View style={[st.chips, { marginBottom: 0 }]}>
+              {liveMeas && (
+                <Pressable onPress={() => setViewLive(true)} style={[st.chip, showingLive && st.chipOn]}>
+                  <Text style={[st.chipText, showingLive && { color: C.onAccent, fontWeight: '600' }]}>{t('live')}</Text>
+                </Pressable>
+              )}
+              {measurements.map((m) => {
+                const on = !showingLive && saved?.id === m.id;
+                return (
+                  <Pressable
+                    key={m.id}
+                    onPress={() => { setSelectedId(on ? null : m.id); setViewLive(false); }}
+                    style={[st.chip, on && st.chipOn]}
+                  >
+                    <Text style={[st.chipText, on && { color: C.onAccent, fontWeight: '600' }]}>{labelOf(m)}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text style={[st.dim, { marginTop: measurements.length ? 8 : 0 }]}>{measurements.length ? t('savedHint') : t('savedEmpty')}</Text>
+          </Card>
+        )}
+
+        {selected && res && !res.ok && (
+          <Card title={`${t('result')} · ${labelOf(selected)}`}>
+            <Text style={st.warn}>{msgText(res.error)}</Text>
+            {!showingLive && (
+              <>
+                <View style={{ height: 10 }} />
+                <Btn title={t('remove')} kind="danger" onPress={() => remove(selected.id)} />
+              </>
+            )}
+          </Card>
+        )}
+
+        {selected && res && res.ok && (
+          <>
+            {selected.demo && (
+              <View style={st.demoBanner}>
+                <Text style={st.demoTitle}>DEMO</Text>
+                <Text style={st.demoText}>{t('demoBanner')}</Text>
+              </View>
+            )}
+            <Card title={`${t('waveform')} · ${labelOf(selected)}`} right={<Text style={st.dim}>{`${res.nSamples} ${t('samplesShort')} · ${fmt(res.duration, 0)} s`}</Text>}>
+              <WaveformPlot
+                series={[
+                  ...(avgOn && avg && showingLive ? [{ waveform: avg.w, color: C.text, width: 1.4 }] : []),
+                  ...(refAvg ? [{ waveform: refAvg, color: C.phases[5], width: 1.6 }] : []),
+                  ...(refTrace ? [{ waveform: refTrace, color: C.even, width: 1.6 }] : []),
+                  { waveform: res.waveform, color: C.accentText },
+                ]}
+                shiftFrom={(avgOn && avg && showingLive ? 1 : 0) + (refAvg ? 1 : 0) + (refTrace ? 1 : 0)}
+                points={res.points} width={chartW} height={215} frequency={res.frequency} decimalComma={lang === 'sl'} yMax={lockedY ?? undefined}
+                stream={showingLive && liveMode && streamOn && live.length ? (() => {
+                  // vsak nov vzorec postavimo na njegovo mesto v periodi (faza iz zadnjega izračuna)
+                  const pr = res.phaseRef;
+                  const tLast = live[live.length - 1].t;
+                  const out: { phase: number; value: number; age: number }[] = [];
+                  for (const q of live) {
+                    const age = (tLast - q.t) / STREAM_SECONDS;
+                    if (age > 1) continue;
+                    const dt = q.t - pr.tEnd;
+                    const c = pr.cycles + pr.freq * dt;
+                    out.push({
+                      phase: c - Math.floor(c),
+                      value: pr.dir[0] * q.x + pr.dir[1] * q.y + pr.dir[2] * q.z - (pr.base + pr.baseSlope * dt),
+                      age,
+                    });
+                  }
+                  return out;
+                })() : undefined}
+              />
+              {((showingLive && liveMode) || adv) && (
+                <View style={st.toggleRow}>
+                  {showingLive && liveMode && (
+                    <View style={st.toggleCol}>
+                      <Text style={st.dim} numberOfLines={1}>{t('streamLabel')}</Text>
+                      <View style={[st.seg, { padding: 2, marginTop: 4 }]}>
+                        {[true, false].map((o) => (
+                          <Pressable key={String(o)} onPress={() => setStreamOn(o)} style={[st.linLogItem, o === streamOn && st.segOn]}>
+                            <Text style={[st.segText, { fontSize: 13 }, o === streamOn && st.segTextOn]}>{o ? t('on') : t('off')}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </View>
+                  )}
+                  {adv && (
+                    <View style={st.toggleCol}>
+                      <Text style={st.dim} numberOfLines={1}>{t('rotCompShort')}</Text>
+                      <View style={[st.seg, { padding: 2, marginTop: 4 }]}>
+                        {[true, false].map((o) => (
+                          <Pressable key={String(o)} onPress={() => setRotComp(o)} style={[st.linLogItem, o === rotComp && st.segOn]}>
+                            <Text style={[st.segText, { fontSize: 13 }, o === rotComp && st.segTextOn]}>{o ? t('on') : t('off')}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </View>
+                  )}
+                </View>
+              )}
+              {showingLive && liveMode && streamOn && <Text style={[st.dim, { marginTop: 4 }]}>{t('streamHint', { s: STREAM_SECONDS })}</Text>}
+              {adv && (!selected.motion || rotComp) && <Text style={[st.dim, { marginTop: 4 }]}>{t(selected.motion ? 'rotCompHint' : 'rotCompNoData')}</Text>}
+              <Text style={[st.dim, { marginTop: 4 }]}>{t('waveHint')}</Text>
+              {showingLive && liveMode && (
+                <>
+                <View style={{ height: 8 }} />
+                <Btn title={t('save', { p: measName.trim() ? `${phase} · ${measName.trim()}` : phase })} onPress={saveLive} disabled={!liveMeas?.result.ok} />
+                <View style={{ flexDirection: 'row', alignItems: 'flex-start', marginTop: 6, gap: 10 }}>
+                  <Text style={[st.dim, { flex: 1 }]}>
+                    {measurements.length
+                      ? `${t('savedList', { list: measurements.map(labelOf).join(', ') })} ${measurements.length < 2 ? t('compareHint') : ''}`
+                      : t('compareHint')}
+                  </Text>
+                  {measurements.length > 0 && (
+                    <Pressable onPress={askClearSaved} hitSlop={8}>
+                      <Text style={{ color: C.danger, fontWeight: '600' }}>{t('clearSaved')}</Text>
+                    </Pressable>
+                  )}
+                </View>
+                </>
+              )}
+              {/* v osnovnem načinu je navpična os vedno samodejna */}
+              {adv && <Text style={st.label}>{t('vAxis')}</Text>}
+              {/* 1. vrstica: os (preklop samodejno/zaklenjeno) + shrani krivuljo; 2. vrstica: povprečje + shrani povprečje */}
+              {adv && <View style={st.btnRow}>
+                <Pressable
+                  onPress={() => setLockedY(lockedY != null ? null : waveformRange(res.waveform, res.points))}
+                  style={[st.avgBtn, lockedY != null && { borderColor: C.text }]}
+                >
+                  <Text numberOfLines={1} style={[st.segText, lockedY != null && st.segTextOn]}>
+                    {lockedY != null ? `${t('locked')} ±${fmt(lockedY, 0)} µT` : t('autoAxis')}
+                  </Text>
+                </Pressable>
+                {adv && <Pressable
+                  onPress={() => setRefTrace(refTrace ? null : [...res.waveform])}
+                  style={[st.avgBtn, refTrace && { borderColor: C.even }]}
+                >
+                  <Text numberOfLines={1} style={[st.segText, refTrace && { color: C.even, fontWeight: '600' }]}>
+                    {refTrace ? t('clearTrace') : t('saveTrace')}
+                  </Text>
+                </Pressable>}
+              </View>}
+              {adv && <View style={st.btnRow}>
+                <Pressable
+                  onPress={() => { setAvg(null); setAvgOn((v) => !v); }}
+                  style={[st.avgBtn, avgOn && { borderColor: C.text }]}
+                >
+                  <Text numberOfLines={1} style={[st.segText, avgOn && st.segTextOn]}>
+                    {avgOn && avg ? `${t('avgTrace')} (${avg.n})` : t('avgTrace')}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => setRefAvg(refAvg ? null : avg ? [...avg.w] : null)}
+                  disabled={!refAvg && !(avgOn && avg)}
+                  style={[st.avgBtn, refAvg && { borderColor: C.phases[5] }, !refAvg && !(avgOn && avg) && { opacity: 0.4 }]}
+                >
+                  <Text numberOfLines={1} style={[st.segText, refAvg && { color: C.phases[5], fontWeight: '600' }]}>
+                    {refAvg ? t('clearAvgTrace') : t('saveAvgTrace')}
+                  </Text>
+                </Pressable>
+              </View>}
+              {(refTrace || refAvg) && <Text style={[st.dim, { marginTop: 4 }]}>{t('traceHint')}</Text>}
+              {avgOn && <Text style={[st.dim, { marginTop: 4 }]}>{showingLive ? t('avgHint') : t('avgLiveOnly')}</Text>}
+              {adv && (<>
+              <Text style={st.label}>{t('axis')}</Text>
+              <Seg options={['auto', 'x', 'y', 'z'] as AxisChoice[]} value={selected.axis} onChange={setAxis} labels={(v) => (v === 'auto' ? t('auto') : v.toUpperCase())} />
+              </>)}
+            </Card>
+
+            <Card title={t('params')}>
+              <View style={st.metrics}>
+                <Metric big label="THD" value={fmt(res.thdF, 1)} unit="%" />
+                <Metric big label={t('frequency')} value={fmt(res.frequency, 3)} unit="Hz" />
+                <Metric big label={t('crest')} value={fmt(res.crest, 2)} />
+                <Metric big label="RMS" value={fmt(res.rms, 1)} unit="µT" />
+                {adv && (<>
+                <Metric label={t('peak')} value={fmt(res.peak, 1)} unit="µT" />
+                <Metric label={t('formFactor')} value={fmt(res.formFactor, 3)} />
+                <Metric label={t('thdR')} value={fmt(res.thdR, 1)} unit="%" />
+                <Metric label={t('kFactor')} value={fmt(res.kFactor, 2)} />
+                <Metric label={t('thdOdd')} value={fmt(res.thdOdd, 1)} unit="%" />
+                <Metric label={t('thdEven')} value={fmt(res.thdEven, 2)} unit="%" />
+                <Metric label={t('p2p')} value={fmt(res.peakToPeak, 1)} unit="µT" />
+                <Metric label={t('nHarm')} value={String(res.maxHarmonic)} />
+                </>)}
+              </View>
+            </Card>
+
+            <Card title={t('fieldCard')}>
+              {(() => {
+                const r = parseFloat(distText.replace(',', '.'));
+                const rOk = Number.isFinite(r) && r > 0 && r < 1000;
+                const amps = rOk ? 0.05 * r * res.resultant : null; // I = 2π·r·B/µ0
+                const pctTxt = (x: number) => (x < 0.001 ? '< 0,1' : fmt(x * 100, x < 0.1 ? 1 : 0));
+                return (
+                  <>
+                    <View style={st.metrics}>
+                      <Metric big label={t('resultant')} value={fmt(res.resultant, 1)} unit="µT" />
+                      <Metric big label={t('currentEst')} value={amps == null ? '–' : fmt(amps, amps < 10 ? 2 : amps < 100 ? 1 : 0)} unit="A" />
+                    </View>
+                    {adv && bg && (
+                      <View style={st.metrics}>
+                        <Metric label={t('bgLevel')} value={fmt(bg.level, 2)} unit="µT" />
+                        <Metric label={t('bgRatio')} value={fmt(res.resultant / bg.level, 1)} unit="×" />
+                      </View>
+                    )}
+                    <Text style={st.label}>{t('distance')}</Text>
+                    <View style={[st.freqBox, { alignSelf: 'flex-start', marginLeft: 0 }]}>
+                      <TextInput
+                        value={distText}
+                        onChangeText={setDistText}
+                        keyboardType="decimal-pad"
+                        style={st.freqInput}
+                      />
+                      <Text style={st.dim}>cm</Text>
+                    </View>
+                    <Text style={[st.dim, { marginTop: 6 }]}>{t('currentNote')}</Text>
+                    {/* izpostavljenost: privzeto skrito, razpre se s tapom */}
+                    <Pressable onPress={() => setExpOpen((v) => !v)} hitSlop={6}>
+                      <Text style={[st.label, { fontWeight: '600' }]}>{expOpen ? '▾ ' : '▸ '}{t('exposure')}</Text>
+                    </Pressable>
+                    {expOpen && (<>
+                    <View style={st.metrics}>
+                      <Metric label={t('expPublic', { b: fmt(icnirpRef(res.frequency, false), 0) })} value={pctTxt(res.exposure.public)} unit="%" />
+                      <Metric label={t('expOcc', { b: fmt(icnirpRef(res.frequency, true), 0) })} value={pctTxt(res.exposure.occupational)} unit="%" />
+                    </View>
+                    <Text style={[st.dim, { marginTop: 4 }]}>{t('exposureNote')}</Text>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 16, marginTop: 6 }}>
+                      <Pressable onPress={() => Linking.openURL(ICNIRP_URL)} hitSlop={6}><Text style={st.link}>ICNIRP 2010 (PDF) ↗</Text></Pressable>
+                      <Pressable onPress={() => Linking.openURL(EU_URL)} hitSlop={6}><Text style={st.link}>{t('euDirective')} ↗</Text></Pressable>
+                    </View>
+                    </>)}
+                  </>
+                );
+              })()}
+            </Card>
+
+            {adv && showingLive && trend.length > 1 && (
+              <Card title={t('trend')} right={<Text style={st.dim}><Text style={{ color: C.accentText, fontWeight: '600' }}>━ RMS µT</Text>{'   '}<Text style={{ color: C.z, fontWeight: '600' }}>━ THD %</Text></Text>}>
+                <TrendPlot data={trend} width={chartW} height={140} decimalComma={lang === 'sl'} scale={scales.trend} />
+                <LinLog label={t('yScale')} value={scales.trend} onChange={(v) => setScale('trend', v)} />
+              </Card>
+            )}
+
+            <Card title={t('harmonics')} right={<Text style={st.dim}>{t('pctFund')}</Text>}>
+              <HarmonicBars harmonics={res.harmonics} count={barCount} width={chartW} height={150} scale={scales.harm} decimalComma={lang === 'sl'} />
+              <LinLog label={t('yScale')} value={scales.harm} onChange={(v) => setScale('harm', v)} />
+              <View style={st.legendRow}>
+              <View style={[st.legend, { flex: 1 }]}>
+                <Text style={{ color: C.odd }}>{t('odd')}</Text>
+                <Text style={{ color: C.even }}>{t('even')}</Text>
+                <Text style={{ color: C.text }}>{t('triplen')}</Text>
+                <Text style={{ color: C.faded }}>{t('faded')}</Text>
+              </View>
+                {/* rdeča zvezdica: izračunanih je manj harmonikov, kot jih prikazuje graf; vedno izrisana, da nič ne skače */}
+                <Text style={{ color: C.danger, fontWeight: '700', fontSize: 18, width: 12, textAlign: 'right', marginTop: 4, opacity: res.maxHarmonic < barCount ? 1 : 0 }}>*</Text>
+              </View>
+              <Text style={st.label}>{t('barsUpTo')}</Text>
+              <Seg options={[10, 20, 40]} value={barCount} onChange={setBarCount} />
+              {adv && (<>
+              <View style={st.tableHead}>
+                <Text style={[st.th, { flex: 0.6 }]}>n</Text>
+                <Text style={st.th}>Hz</Text>
+                <Text style={st.th}>%</Text>
+                <Text style={st.th}>µT</Text>
+                <Text style={st.th}>{t('phaseCol')}</Text>
+              </View>
+              {res.harmonics
+                .filter((h) => h.n <= harmCount)
+                .map((h) => (
+                  <View key={h.n} style={[st.tr, !h.significant && { opacity: 0.45 }]}>
+                    <Text style={[st.td, { flex: 0.6 }]}>{h.n}</Text>
+                    <Text style={st.td}>{fmt(h.n * res.frequency, 0)}</Text>
+                    <Text style={st.td}>{fmt(h.pct, h.pct < 10 ? 2 : 1)}</Text>
+                    <Text style={st.td}>{fmt(h.amp / Math.SQRT2, 2)}</Text>
+                    <Text style={st.td}>{h.n === 1 ? '0°' : `${fmt(h.phaseDeg, 0)}°`}</Text>
+                  </View>
+                ))}
+              <Text style={st.label}>{t('showUpTo')}</Text>
+              <Seg options={[10, 20, 40]} value={harmCount} onChange={setHarmCount} />
+              </>)}
+              <Text style={[st.dim, { marginTop: 6 }]}>{t('harmNote')}</Text>
+            </Card>
+
+            {adv && spec && (
+              <Card title={t('spectrum')} right={<Text style={st.dim}>µT RMS</Text>}>
+                <SpectrumPlot {...spec} width={chartW} height={190} decimalComma={lang === 'sl'} bgAmp={bgAmp} scale={scales.spec} />
+                <LinLog label={t('yScale')} value={scales.spec} onChange={(v) => setScale('spec', v)} />
+                <View style={st.legend}>
+                  <Text style={{ color: C.odd }}>{t('specOdd')}</Text>
+                  <Text style={{ color: C.even }}>{t('specEven')}</Text>
+                  {bgAmp && <Text style={{ color: C.text }}>{t('specBg')}</Text>}
+                </View>
+                <Text style={[st.dim, { marginTop: 6 }]}>{t('specNote', { f: fmt(spec.fsHalf, 1) })}</Text>
+                {/* razlaga preslikave z dejanskimi številkami te meritve */}
+                <Pressable onPress={() => setAliasOpen((v) => !v)} hitSlop={6} style={{ marginTop: 8 }}>
+                  <Text style={st.link}>{aliasOpen ? '▾ ' : '▸ '}{t('aliasH', { h: fmt(spec.fsHalf, 0) })}</Text>
+                </Pressable>
+                {aliasOpen && (() => {
+                  const fs2 = spec.fsHalf * 2;
+                  const rows = [1, 2, 3, 4, 5, 6, 7].map((n) => {
+                    const real = n * res.frequency;
+                    const k = Math.round(real / fs2);
+                    return { n, real, k, seen: Math.abs(real - k * fs2) };
+                  });
+                  return (
+                    <View style={{ marginTop: 6 }}>
+                      <Text style={[st.text, { lineHeight: 20 }]}>{t('aliasText', { fs: fmt(fs2, 1), h: fmt(spec.fsHalf, 1) })}</Text>
+                      <View style={[st.tableHead, { marginTop: 8 }]}>
+                        <Text style={[st.th, { flex: 0.5 }]}>n</Text>
+                        <Text style={[st.th, { flex: 1 }]}>{t('aliasReal')}</Text>
+                        <Text style={[st.th, { flex: 1.6 }]}>{t('aliasCalc')}</Text>
+                        <Text style={[st.th, { flex: 1 }]}>{t('aliasSeen')}</Text>
+                      </View>
+                      {rows.map((r) => (
+                        <View key={r.n} style={st.tr}>
+                          <Text style={[st.td, { flex: 0.5, color: r.n % 2 ? C.odd : C.even }]}>{r.n}</Text>
+                          <Text style={[st.td, { flex: 1 }]}>{fmt(r.real, 1)} Hz</Text>
+                          <Text style={[st.td, { flex: 1.6 }]}>{r.k === 0 ? '–' : `|${fmt(r.real, 1)} − ${r.k}·${fmt(fs2, 1)}|`}</Text>
+                          <Text style={[st.td, { flex: 1 }]}>{fmt(r.seen, 1)} Hz</Text>
+                        </View>
+                      ))}
+                      <Text style={[st.dim, { marginTop: 8 }]}>{t('aliasMore')}</Text>
+                      <Pressable onPress={() => Linking.openURL(ALIAS_URL)} hitSlop={6}><Text style={st.link}>Wikipedia: Aliasing ↗</Text></Pressable>
+                    </View>
+                  );
+                })()}
+              </Card>
+            )}
+
+            <Card title={adv ? t('quality') : t('warnings')}>
+              {adv && (<>
+              <View style={st.metrics}>
+                <Metric label={t('sampleRate')} value={fmt(res.sampleRate, 2)} unit="Hz" />
+                <Metric label={t('coverage')} value={fmt(res.quality.coverage * 100, 0)} unit="%" />
+                <Metric label={t('r2')} value={fmt(res.quality.r2, 4)} />
+                <Metric label={t('noise')} value={fmt(res.quality.noise, 2)} unit="µT" />
+                <Metric label={t('drift')} value={res.quality.tracked ? fmt(res.quality.driftCycles * 360, 1) : '–'} unit={res.quality.tracked ? '°' : ''} />
+                <Metric label={t('staticField')} value={fmt(res.staticField, 0)} unit="µT" />
+              </View>
+              <Text style={[st.dim, { marginTop: 6 }]}>
+                {t('direction')}: [{res.direction.map((v) => fmt(v, 2)).join('; ')}]
+              </Text>
+              {res.motion && (
+                <Text style={[st.dim, { marginTop: 4 }]}>
+                  {t('motionInfo', { deg: fmt(res.motion.maxDeg, 1), ut: fmt(res.motion.rotField, 2), a: fmt(res.motion.accRms, 2) })}
+                </Text>
+              )}
+              </>)}
+              {/* stalna višina, da kartica ne skače, ko se opozorila spreminjajo */}
+              <ScrollView style={st.warnBox} nestedScrollEnabled>
+                {adv && bg && res.resultant / bg.level < 3 && (
+                  <Text style={st.warn}>⚠ {t('bgWarn', { r: fmt(res.resultant / bg.level, 1) })}</Text>
+                )}
+                {res.quality.warnings.length ? (
+                  res.quality.warnings.map((w, i) => (
+                    <Text key={i} style={st.warn}>⚠ {msgText(w)}</Text>
+                  ))
+                ) : (
+                  <Text style={[st.dim, { marginTop: 8 }]}>{t('noWarnings')}</Text>
+                )}
+              </ScrollView>
+              <View style={{ height: 10 }} />
+              <View style={[st.row, { gap: 10 }]}>
+                <View style={{ flex: 1 }}><Btn title={measurements.length ? t('shareCsvN', { n: measurements.length }) : t('shareCsv')} kind="ghost" onPress={() => shareCsv(selected)} /></View>
+                <View style={{ flex: 1 }}><Btn title={pdfBusy ? t('archWorking') : measurements.length ? t('pdfN', { n: measurements.length }) : t('pdf')} kind="ghost" disabled={pdfBusy} onPress={() => sharePdf(selected)} /></View>
+              </View>
+              {!showingLive && (
+                <View style={{ marginTop: 10 }}><Btn title={t('remove')} kind="danger" onPress={() => remove(selected.id)} /></View>
+              )}
+            </Card>
+          </>
+        )}
+
+        {ok.length >= 2 && <Compare items={ok} chartW={chartW} onClear={askClearSaved} />}
+
+        <Text style={[st.dim, { textAlign: 'center', marginTop: 8 }]}>{t('footer')}</Text>
+        <Text style={[st.dim, { textAlign: 'center', marginTop: 4, fontSize: 11 }]}>{`v${APP_VERSION} · ${BUILD}`}</Text>
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+function Compare({ items, chartW, onClear }: { items: Measurement[]; chartW: number; onClear: () => void }) {
+  const { t, fmt, lang } = useI18n();
+  const [mode, setMode] = useState<'real' | 'norm'>('real');
+  const norm = mode === 'norm';
+  // skrite krivulje (id meritve); nove meritve so privzeto vidne
+  const [hidden, setHidden] = useState<Set<number>>(new Set());
+  const toggle = (id: number) => setHidden((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  // barva po vodniku: L1 rdeča, L2 zelena, L3 oranžna, N modra
+  const colorOf = (label: string, i: number) => { const k = ['L1', 'L2', 'L3', 'N', '1', '2', '3', '4'].indexOf(label); return C.phases[k >= 0 ? k : i % C.phases.length]; };
+  const rows = items.map((m, i) => ({ m, r: m.result as Extract<AnalysisOutput, { ok: true }>, color: colorOf(m.label, i) }));
+  const phases = rows.filter((x) => ['L1', 'L2', 'L3'].includes(x.m.label));
+  let imbalance: number | null = null;
+  if (phases.length === 3) {
+    const v = phases.map((x) => x.r.rms);
+    const avg = (v[0] + v[1] + v[2]) / 3;
+    imbalance = (100 * Math.max(...v.map((q) => Math.abs(q - avg)))) / avg;
+  }
+  const shown = rows.filter((x) => !hidden.has(x.m.id));
+  const allOn = shown.length === rows.length;
+  return (
+    <Card title={t('compare')}>
+      <Text style={[st.label, { marginTop: 0 }]}>{t('cmpShow')}</Text>
+      <View style={[st.chips, { marginBottom: 10 }]}>
+        <Pressable onPress={() => setHidden(new Set())} style={[st.chip, allOn && st.chipOn]}>
+          <Text style={[st.chipText, allOn && { color: C.onAccent, fontWeight: '600' }]}>{t('cmpAll')}</Text>
+        </Pressable>
+        {rows.map((x) => {
+          const on = !hidden.has(x.m.id);
+          return (
+            <Pressable key={x.m.id} onPress={() => toggle(x.m.id)} style={[st.chip, { borderColor: on ? x.color : C.border, borderWidth: 1.5 }, !on && { opacity: 0.5 }]}>
+              <Text style={[st.chipText, { color: on ? x.color : C.dim, fontWeight: on ? '600' : '400' }]}>{on ? '● ' : '○ '}{measLabel(x.m)}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {shown.length ? (
+        <WaveformPlot
+          series={shown.map((x) => {
+            // normalizirano: vsaka oblika raztegnjena na RMS najmočnejše prikazane meritve
+            const k = norm && x.r.rms > 0 ? Math.max(...shown.map((y) => y.r.rms)) / x.r.rms : 1;
+            return { waveform: k === 1 ? x.r.waveform : x.r.waveform.map((v) => v * k), color: x.color };
+          })} width={chartW} height={185} frequency={shown[0].r.frequency} decimalComma={lang === 'sl'} />
+      ) : (
+        <View style={{ height: 185, alignItems: 'center', justifyContent: 'center' }}><Text style={st.dim}>{t('cmpNone')}</Text></View>
+      )}
+      <Seg options={['real', 'norm'] as ('real' | 'norm')[]} labels={(o) => (o === 'real' ? t('ampReal') : t('ampNorm'))} value={mode} onChange={setMode} />
+      {norm && <Text style={[st.dim, { marginTop: 4 }]}>{t('normHint')}</Text>}
+      <View style={st.tableHead}>
+        <Text style={st.th}>{t('colMeas')}</Text>
+        <Text style={st.th}>RMS µT</Text>
+        <Text style={st.th}>THD %</Text>
+        <Text style={st.th}>{t('colCrest')}</Text>
+        <Text style={st.th}>K</Text>
+      </View>
+      {rows.map((x) => (
+        <Pressable key={x.m.id} onPress={() => toggle(x.m.id)} style={[st.tr, hidden.has(x.m.id) && { opacity: 0.4 }]}>
+          <Text style={[st.td, { color: x.color }]}>{measLabel(x.m)}</Text>
+          <Text style={st.td}>{fmt(x.r.rms, 1)}</Text>
+          <Text style={st.td}>{fmt(x.r.thdF, 1)}</Text>
+          <Text style={st.td}>{fmt(x.r.crest, 2)}</Text>
+          <Text style={st.td}>{fmt(x.r.kFactor, 2)}</Text>
+        </Pressable>
+      ))}
+      {imbalance !== null && (
+        <Text style={[st.text, { marginTop: 10 }]}>
+          {t('imbalance')}<Text style={{ color: C.accentText }}>{fmt(imbalance, 1)} %</Text>
+        </Text>
+      )}
+      <Text style={[st.dim, { marginTop: 6 }]}>{t('compareNote')}</Text>
+      <View style={{ height: 10 }} />
+      <Btn title={t('clearCompare')} kind="danger" onPress={onClear} />
+    </Card>
+  );
+}
+
+export default function App() {
+  const [lang, setLangState] = useState<Lang>('en');
+  const [theme, setThemeState] = useState<Theme>(Appearance.getColorScheme() === 'light' ? 'light' : 'dark');
+  // paleta in slogi se zamenjajo pred izrisom
+  useMemo(() => {
+    applyPalette(theme === 'light' ? LIGHT : DARK);
+    st = makeStyles();
+  }, [theme]);
+  useEffect(() => {
+    AsyncStorage.getItem(THEME_KEY)
+      .then((v) => { if (v === 'dark' || v === 'light') setThemeState(v); })
+      .catch(() => {});
+  }, []);
+  const setTheme = (th: Theme) => {
+    setThemeState(th);
+    AsyncStorage.setItem(THEME_KEY, th).catch(() => {});
+  };
+  // shranjena izbira jezika
+  useEffect(() => {
+    AsyncStorage.getItem(LANG_KEY)
+      .then((v) => { if (v === 'sl' || v === 'en') setLangState(v); })
+      .catch(() => {});
+  }, []);
+  const setLang = (l: Lang) => {
+    setLangState(l);
+    AsyncStorage.setItem(LANG_KEY, l).catch(() => {});
+  };
+  const i18n = useMemo(() => makeI18n(lang), [lang]);
+  return (
+    <SafeAreaProvider>
+      <I18nContext.Provider value={i18n}>
+        <MainScreen lang={lang} setLang={setLang} theme={theme} setTheme={setTheme} />
+      </I18nContext.Provider>
+    </SafeAreaProvider>
+  );
+}
+
+const makeStyles = () => StyleSheet.create({
+  safe: { flex: 1, backgroundColor: C.bg },
+  scroll: { padding: 16, paddingBottom: 48, maxWidth: 700, width: '100%', alignSelf: 'center' },
+  headRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14, gap: 8 },
+  logo: { width: 170, height: 170 / 8.68 },
+  headBtns: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  modalBack: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: 20 },
+  modalCard: { backgroundColor: C.card, borderRadius: 16, borderWidth: 1, borderColor: C.border, padding: 20, maxHeight: '88%', maxWidth: 560, width: '100%', alignSelf: 'center' },
+  themeBtn: { width: 32, height: 30, borderRadius: 8, backgroundColor: C.segBg, alignItems: 'center', justifyContent: 'center' },
+  langSeg: { flexDirection: 'row', backgroundColor: C.segBg, borderRadius: 8, padding: 2 },
+  langItem: { paddingVertical: 5, paddingHorizontal: 9, borderRadius: 6 },
+  h2: { color: C.text, fontSize: 24, fontWeight: '700' },
+  sub: { color: C.dim, fontSize: 14, marginBottom: 14 },
+  card: { backgroundColor: C.card, borderRadius: 14, borderWidth: 1, borderColor: C.border, padding: 14, marginBottom: 14 },
+  cardHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
+  cardTitle: { color: C.text, fontSize: 17, fontWeight: '600' },
+  text: { color: C.text, fontSize: 14 },
+  dim: { color: C.dim, fontSize: 12 },
+  label: { color: C.dim, fontSize: 12, marginTop: 12, marginBottom: 6 },
+  warn: { color: C.warn, fontSize: 13, marginTop: 8, lineHeight: 18 },
+  demoBanner: { borderWidth: 2, borderColor: C.warn, borderRadius: 12, padding: 12, marginBottom: 14, flexDirection: 'row', alignItems: 'center', gap: 12 },
+  demoTitle: { color: C.warn, fontSize: 20, fontWeight: '800', letterSpacing: 1 },
+  demoText: { color: C.warn, fontSize: 13, lineHeight: 18, flex: 1 },
+  warnBox: { height: 150, marginTop: 6, borderTopWidth: 1, borderTopColor: C.border },
+  link: { color: C.z, fontSize: 13, marginTop: 8 },
+  legendRow: { flexDirection: 'row', alignItems: 'flex-start' },
+  legend: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 10, rowGap: 4, marginTop: 6 },
+  liveRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' },
+  axisChip: { borderWidth: 1.5, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 8 },
+  axisChipOff: { borderColor: C.border, backgroundColor: C.segBg },
+  axisChipText: { fontSize: 14, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  zoomBtn: { width: 40, height: 34, borderRadius: 8, backgroundColor: C.btnBg, alignItems: 'center', justifyContent: 'center' },
+  zoomBtnText: { color: C.text, fontSize: 20, fontWeight: '600' },
+  zoomText: { color: C.text, fontSize: 14, minWidth: 34, textAlign: 'center' },
+  centerBtn: { flex: 1, height: 34, borderRadius: 8, paddingHorizontal: 12, backgroundColor: C.btnBg, justifyContent: 'center', alignItems: 'center' },
+  centerBtnOn: { backgroundColor: C.accent },
+  freqBox: { flexDirection: 'row', alignItems: 'center', marginLeft: 8, borderWidth: 1.5, borderColor: C.accent, borderRadius: 9, paddingHorizontal: 8, height: 38 },
+  freqInput: { color: C.text, fontSize: 16, fontWeight: '600', width: 64, paddingVertical: 0, textAlign: 'right', marginRight: 4 },
+  row: { flexDirection: 'row', alignItems: 'center' },
+  seg: { flexDirection: 'row', backgroundColor: C.segBg, borderRadius: 9, padding: 3 },
+  linLogRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 8, marginTop: 6 },
+  toggleRow: { flexDirection: 'row', gap: 12, marginTop: 8 },
+  toggleCol: { flex: 1, alignItems: 'flex-start' },
+  linLogItem: { paddingVertical: 4, paddingHorizontal: 12, borderRadius: 7, alignItems: 'center' },
+  segItem: { flex: 1, paddingVertical: 8, borderRadius: 7, alignItems: 'center' },
+  segOn: { backgroundColor: C.segOn },
+  segText: { color: C.dim, fontSize: 14 },
+  segTextOn: { color: C.text, fontWeight: '600' },
+  segInputItem: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', overflow: 'hidden', paddingVertical: 6.5, borderWidth: 1.5, borderColor: C.accent },
+  segInput: { color: C.text, fontSize: 13, fontWeight: '600', padding: 0, width: 32, textAlign: 'right', marginRight: 2 },
+  btn: { backgroundColor: C.accent, borderRadius: 10, paddingVertical: 13, alignItems: 'center' },
+  btnGhost: { backgroundColor: 'transparent', borderWidth: 1, borderColor: C.border },
+  btnDanger: { backgroundColor: 'transparent', borderWidth: 1, borderColor: C.dangerBorder },
+  btnText: { color: C.onAccent, fontWeight: '700', fontSize: 15 },
+  progress: { height: 8, backgroundColor: C.segBg, borderRadius: 4, overflow: 'hidden', marginBottom: 8 },
+  progressBar: { height: 8, backgroundColor: C.accent },
+  btnRow: { flexDirection: 'row', gap: 8, marginTop: 8, height: 38 },
+  avgBtn: { flex: 1, borderWidth: 1.5, borderColor: C.border, borderRadius: 8, backgroundColor: C.segBg, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6 },
+  liveBar: { flexDirection: 'row', alignItems: 'center', borderRadius: 18, borderWidth: 1, borderColor: C.border, paddingVertical: 8, paddingHorizontal: 12, marginBottom: 14 },
+  liveBarOn: { backgroundColor: C.accent, borderColor: C.accent },
+  liveBarHead: { flexShrink: 0, marginRight: 10, fontWeight: '700' },
+  liveBarCell: { flex: 1, textAlign: 'right' },
+  liveBarText: { fontSize: 13, fontVariant: ['tabular-nums'] },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 14 },
+  archBtn: { borderWidth: 1, borderColor: C.accent, borderRadius: 14, paddingVertical: 4, paddingHorizontal: 10 },
+  archBtnText: { color: C.accentText, fontSize: 13, fontWeight: '600' },
+  archRow: { borderTopWidth: 1, borderTopColor: C.border, paddingVertical: 10 },
+  archAct: { color: C.accentText, fontSize: 14, fontWeight: '600' },
+  noteBox: { marginTop: 8, borderWidth: 1, borderColor: C.warn, borderRadius: 10, padding: 10 },
+  noteText: { color: C.warn, fontSize: 13, lineHeight: 18 },
+  nameInput: { borderWidth: 1, borderColor: C.border, borderRadius: 9, paddingHorizontal: 10, height: 40, color: C.text, fontSize: 15 },
+  chip: { borderRadius: 16, borderWidth: 1, borderColor: C.border, paddingVertical: 6, paddingHorizontal: 12 },
+  chipOn: { backgroundColor: C.accent, borderColor: C.accent },
+  chipText: { color: C.text, fontSize: 13 },
+  metrics: { flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -4 },
+  metric: { width: '50%', padding: 4 },
+  metricBig: {},
+  metricLabel: { color: C.dim, fontSize: 12 },
+  metricValue: { color: C.text, fontSize: 18, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  metricValueBig: { color: C.accentText, fontSize: 26 },
+  metricUnit: { color: C.dim, fontSize: 13, fontWeight: '400' },
+  tableHead: { flexDirection: 'row', borderBottomWidth: 1, borderColor: C.border, paddingVertical: 6, marginTop: 10 },
+  th: { flex: 1, color: C.dim, fontSize: 12 },
+  tr: { flexDirection: 'row', paddingVertical: 4 },
+  td: { flex: 1, color: C.text, fontSize: 13, fontVariant: ['tabular-nums'] },
 });
+
+let st = makeStyles();
