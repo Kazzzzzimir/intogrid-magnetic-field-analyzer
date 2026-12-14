@@ -212,10 +212,13 @@ export function LivePlot({
         return (
           <G key={`t${k}`}>
             {k > 0 && <Line x1={x} x2={x} y1={top} y2={bot} stroke={C.grid} strokeWidth={1} />}
-            <SvgText x={x} y={height - 3} fill={C.dim} fontSize={9} textAnchor={k === 0 ? 'end' : 'middle'}>{k === 0 ? '0 s' : `−${k}`}</SvgText>
+            {/* oznaka tik ob levem robu bi prekrila enoto µT */}
+            {x > L + 12 && <SvgText x={x} y={height - 3} fill={C.dim} fontSize={9} textAnchor={k === 0 ? 'end' : 'middle'}>{k === 0 ? '0 s' : `−${k}`}</SvgText>}
           </G>
         );
       })}
+      {/* enota navpične osi levo spodaj (vrednosti senzorja so v µT) */}
+      <SvgText x={L - 4} y={height - 3} fill={C.dim} fontSize={9} textAnchor="end">[µT]</SvgText>
       {axes.map((a) => (
         <Path key={a} d={pathFor(a)} stroke={liveColor(a)} strokeWidth={a === 'a' ? 1.6 : 1.2} fill="none" />
       ))}
@@ -301,14 +304,21 @@ export function WaveformPlot({
     return decimalComma ? s.replace('.', ',') : s;
   };
   const anchor = (d: number) => (d === 0 ? 'start' : d === 360 ? 'end' : 'middle');
+  // oznake v µT: do 3 mestna števila brez odvečnih ničel (tudi pri šibkem polju, npr. 0,25)
+  const yLabel = (v: number) => {
+    const t = v === 0 ? '0' : String(Number(v.toPrecision(3)));
+    return decimalComma ? t.replace('.', ',') : t;
+  };
   return (
     <Svg width={width} height={height}>
       {[-1, -0.5, 0, 0.5, 1].map((q) => (
         <G key={q}>
           <Line x1={L} x2={L + W} y1={Y(q * max)} y2={Y(q * max)} stroke={q === 0 ? C.dim : C.grid} strokeWidth={1} />
-          <SvgText x={L - 4} y={Y(q * max) + 4} fill={C.dim} fontSize={10} textAnchor="end">{(q * max).toFixed(0)}</SvgText>
+          <SvgText x={L - 4} y={Y(q * max) + 4} fill={C.dim} fontSize={10} textAnchor="end">{yLabel(q * max)}</SvgText>
         </G>
       ))}
+      {/* enota navpične osi levo zgoraj (kot [ms] spodaj) */}
+      <SvgText x={L - 4} y={T - 5} fill={C.dim} fontSize={10} textAnchor="end">[µT]</SvgText>
       {[0, 90, 180, 270, 360].map((d) => (
         <G key={d}>
           <Line x1={X(d / 360)} x2={X(d / 360)} y1={T} y2={T + H} stroke={C.grid} strokeWidth={1} />

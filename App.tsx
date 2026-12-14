@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Appearance, Image, Linking, Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
+import { Alert, Appearance, AppState, Image, Linking, Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { DeviceMotion, MagnetometerUncalibrated } from 'expo-sensors';
@@ -13,6 +13,7 @@ import { archiveAdd, archiveDelete, archiveMotion, archiveSamples, buildBackup, 
 import * as Print from 'expo-print';
 import { buildReportHtml, type ReportItem } from './src/report';
 import { demoSamples } from './src/demo';
+import { NOISY_DT, setQuietSensor } from './src/quietSensor';
 import { type YScale, applyPalette, C, DARK, HarmonicBars, LIGHT, SpectrumPlot, TrendPlot, waveformRange, type TrendPoint, LIVE_AXES, LivePlot, liveColor, WaveformPlot, type LiveAxis } from './src/charts';
 import { I18nContext, makeI18n, useI18n, type Lang } from './src/i18n';
 
@@ -91,7 +92,7 @@ function LinLog({ value, onChange, label }: { value: YScale; onChange: (v: YScal
 const THEME_KEY = 'theme';
 const APP_VERSION = '1.0.0';
 // oznaka objave (EAS Update): po vsaki objavi se poveča, da se na telefonu vidi, ali je naložena zadnja
-const BUILD = 'b59';
+const BUILD = 'b66';
 const ICNIRP_URL = 'https://www.icnirp.org/cms/upload/publications/ICNIRPLFgdl.pdf';
 const ALIAS_URL = 'https://en.wikipedia.org/wiki/Aliasing';
 const EU_URL = 'https://eur-lex.europa.eu/eli/dir/2013/35/oj';
@@ -168,6 +169,11 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   };
 
   const [available, setAvailable] = useState<boolean | null>(null);
+  // iPhone: magnetometer je v tihem načinu le, ko telefon govori -> med merjenjem govor 1 % v zanki
+  const [quietOn, setQuietOn] = useState(true);
+  const [appActive, setAppActive] = useState(AppState.currentState === 'active');
+  // ocenjeni način senzorja iz intervala vzorčenja zadnjih 2 s (tihi ~9,9 ms, šumni ~9,8 ms)
+  const [sensorMode, setSensorMode] = useState<{ quiet: boolean; fs: number } | null>(null);
   const [live, setLive] = useState<Sample[]>([]);
   // zaporedna številka prvega vzorca v `live` (da je izbira »vsak drugi« stabilna, ko okno drsi)
   const [liveBase, setLiveBase] = useState(0);
@@ -229,11 +235,11 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   const [adv, setAdvState] = useState(false);
   useEffect(() => {
     AsyncStorage.getItem(ROTCOMP_KEY).then((v) => { if (v === '1') { rotCompRef.current = true; setRotCompState(true); } }).catch(() => {});
-    AsyncStorage.getItem(STREAM_KEY).then((v) => { setStreamOnState(v === '1'); }).catch(() => {});
     AsyncStorage.getItem(SCALE_KEY).then((v) => { if (v) setScales({ ...SCALE_DEF, ...(JSON.parse(v) as Partial<ScaleSet>) }); }).catch(() => {});
     AsyncStorage.getItem(ADV_KEY).then((v) => {
       if (v !== '1') return;
       setAdvState(true);
+      AsyncStorage.getItem(STREAM_KEY).then((x) => { setStreamOnState(x === '1'); }).catch(() => {});
       AsyncStorage.getItem(SENSOR_EVERY_KEY).then((e) => { if (e === '2') setSensorEveryState(2); }).catch(() => {});
       AsyncStorage.getItem(SENSOR_WIN_KEY).then((w) => { const n = Number(w); if (SENSOR_WINDOWS.includes(n)) { sensorWinRef.current = n; setSensorWinState(n); } }).catch(() => {});
     }).catch(() => {});
@@ -255,7 +261,9 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       if (zoomIdx !== 0 || liveOffset != null) items.push(t('rsZoom'));
       if (avgOn || refTrace || refAvg) items.push(t('rsTraces'));
       if (rotComp) items.push(t('rsRotComp'));
+      if (streamOn) items.push(t('rsStream'));
       if (sensorWin !== 3 || sensorEvery !== 1) items.push(t('rsSensorView'));
+      if (!quietOn) items.push(t('rsQuiet'));
       if (items.length) {
         setResetNote(t('rsNote', { list: items.join('; ') }));
         noteTimer.current = setTimeout(() => setResetNote(null), 8000);
@@ -267,8 +275,10 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       setZoomIdx(0); setLiveOffset(null);
       setAvgOn(false); setAvg(null); setRefTrace(null); setRefAvg(null); setLockedY(null);
       if (rotComp) setRotComp(false);
+      if (streamOn) setStreamOn(false);
       if (sensorWin !== 3) setSensorWin(3);
       if (sensorEvery !== 1) setSensorEvery(1);
+      setQuietOn(true);
     }
   };
   const [infoOpen, setInfoOpen] = useState(false);
@@ -384,6 +394,16 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
     return () => clearInterval(id);
   }, [randomSampling, available]);
 
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (st) => setAppActive(st === 'active'));
+    return () => sub.remove();
+  }, []);
+  useEffect(() => {
+    if (!available || !appActive || !quietOn) { setQuietSensor(false); return; }
+    setQuietSensor(true);
+    return () => setQuietSensor(false);
+  }, [available, appActive, quietOn]);
+
   // senzor
   useEffect(() => {
     let sub: { remove: () => void } | null = null;
@@ -451,6 +471,8 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       })
       .catch(() => setAvailable(false));
     let lastLive = 0;
+    let lastMode = 0;
+    let quietPrev: boolean | null = null;
     const timer = setInterval(() => {
       const buf = liveRef.current;
       const win = sensorWinRef.current;
@@ -464,6 +486,25 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
         while (i > 0 && tEnd - buf[i - 1].t <= win) i--;
         setLive(buf.slice(i));
         setLiveBase(liveTotalRef.current - buf.length + i);
+      }
+      // način senzorja: povprečni interval zadnjih 2 s; luknje štejemo kot izpuščene vzorce
+      if (Platform.OS === 'ios' && buf.length > 60 && now - lastMode >= 1000) {
+        lastMode = now;
+        const tEnd = buf[buf.length - 1].t;
+        let i = buf.length - 1;
+        while (i > 0 && tEnd - buf[i - 1].t <= 2) i--;
+        const dts: number[] = [];
+        for (let k = i + 1; k < buf.length; k++) dts.push(buf[k].t - buf[k - 1].t);
+        if (dts.length >= 50) {
+          const med = [...dts].sort((a, b) => a - b)[dts.length >> 1];
+          let cnt = 0;
+          for (const d of dts) cnt += d > 1.5 * med ? Math.round(d / med) : 1;
+          const dt = (tEnd - buf[i].t) / cnt;
+          // histereza ±0,01 ms okoli meje
+          const quiet = quietPrev === null ? dt >= NOISY_DT : quietPrev ? dt > NOISY_DT - 0.00001 : dt > NOISY_DT + 0.00001;
+          quietPrev = quiet;
+          setSensorMode({ quiet, fs: 1 / dt });
+        }
       }
       const r = recRef.current;
       if (r && r.start !== null && r.samples.length) setRecProgress((r.samples[r.samples.length - 1].t - r.start) / r.duration);
@@ -670,10 +711,10 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
     } catch { Alert.alert(t('pdfError')); }
     setPdfBusy(false);
   };
-  // če obstajajo shranjene meritve, poročilo zajame vse; sicer trenutno
-  const sharePdf = (m: Measurement | null) => {
-    const list = measurements.length ? measurements : m ? [m] : [];
-    makePdf(list.map((x) => ({ label: labelOf(x), ts: x.ts ?? (x.id === LIVE_ID ? Date.now() : undefined), demo: x.demo, result: x.result })));
+  // poročilo samo iz shranjenih meritev (vse; pri dveh ali več tudi primerjava)
+  const sharePdf = () => {
+    if (!measurements.length) return;
+    makePdf(measurements.map((x) => ({ label: labelOf(x), conductor: x.label, ts: x.ts, demo: x.demo, result: x.result })));
   };
 
   // --- arhiv
@@ -713,7 +754,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
     const items: ReportItem[] = [];
     for (const e of list) {
       const smp = await archiveSamples(e.id);
-      if (smp) items.push({ label: archEntryLabel(e), ts: e.ts, demo: false, result: analyzeWithMotion(smp, await archiveMotion(e.id), e.axis, e.nominal, rotComp) });
+      if (smp) items.push({ label: archEntryLabel(e), conductor: e.label, ts: e.ts, demo: false, result: analyzeWithMotion(smp, await archiveMotion(e.id), e.axis, e.nominal, rotComp) });
     }
     setArchBusy(false);
     await makePdf(items);
@@ -921,6 +962,17 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
               {showAxes.a && (
                 <Text style={[st.dim, { marginTop: 4 }]}>{t('autoHint')}{autoAxisName ? ` (${t('mostly', { a: autoAxisName })})` : ''}.</Text>
               )}
+              {sensorMode && (
+                <Text style={[st.dim, { marginTop: 4 }, !sensorMode.quiet && { color: C.warn }]}>
+                  {t('sensorMode')}: <Text style={{ fontWeight: '700', color: sensorMode.quiet ? C.text : C.warn }}>{sensorMode.quiet ? t('modeQuiet') : t('modeNoisy')}</Text>
+                  {` (${fmt(sensorMode.fs, 1)} Hz${liveMeas?.result.ok ? ` · ${t('noiseShort')} ${fmt(liveMeas.result.quality.noise, 3)} µT` : ''})`}
+                </Text>
+              )}
+              {adv && Platform.OS === 'ios' && (<>
+              <Text style={st.label}>{t('quietLabel')}</Text>
+              <Seg options={[1, 0]} value={quietOn ? 1 : 0} onChange={(v) => setQuietOn(v === 1)} labels={(v) => (v ? t('on') : t('off'))} />
+              <Text style={[st.dim, { marginTop: 4 }]}>{t('quietHint')}</Text>
+              </>)}
               {adv && (<>
               <Text style={st.label}>{t('sensorWin')}</Text>
               <Seg options={SENSOR_WINDOWS} value={sensorWin} onChange={setSensorWin} labels={(v) => `${v} s`} />
@@ -1172,7 +1224,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
                 ]}
                 shiftFrom={(avgOn && avg && showingLive ? 1 : 0) + (refAvg ? 1 : 0) + (refTrace ? 1 : 0)}
                 points={res.points} width={chartW} height={215} frequency={res.frequency} decimalComma={lang === 'sl'} yMax={lockedY ?? undefined}
-                stream={showingLive && liveMode && streamOn && live.length ? (() => {
+                stream={adv && showingLive && liveMode && streamOn && live.length ? (() => {
                   // vsak nov vzorec postavimo na njegovo mesto v periodi (faza iz zadnjega izračuna)
                   const pr = res.phaseRef;
                   const tLast = live[live.length - 1].t;
@@ -1191,7 +1243,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
                   return out;
                 })() : undefined}
               />
-              {((showingLive && liveMode) || adv) && (
+              {adv && (
                 <View style={st.toggleRow}>
                   {showingLive && liveMode && (
                     <View style={st.toggleCol}>
@@ -1219,7 +1271,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
                   )}
                 </View>
               )}
-              {showingLive && liveMode && streamOn && <Text style={[st.dim, { marginTop: 4 }]}>{t('streamHint', { s: STREAM_SECONDS })}</Text>}
+              {adv && showingLive && liveMode && streamOn && <Text style={[st.dim, { marginTop: 4 }]}>{t('streamHint', { s: STREAM_SECONDS })}</Text>}
               {adv && (!selected.motion || rotComp) && <Text style={[st.dim, { marginTop: 4 }]}>{t(selected.motion ? 'rotCompHint' : 'rotCompNoData')}</Text>}
               <Text style={[st.dim, { marginTop: 4 }]}>{t('waveHint')}</Text>
               {showingLive && liveMode && (
@@ -1484,8 +1536,9 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
               <View style={{ height: 10 }} />
               <View style={[st.row, { gap: 10 }]}>
                 <View style={{ flex: 1 }}><Btn title={measurements.length ? t('shareCsvN', { n: measurements.length }) : t('shareCsv')} kind="ghost" onPress={() => shareCsv(selected)} /></View>
-                <View style={{ flex: 1 }}><Btn title={pdfBusy ? t('archWorking') : measurements.length ? t('pdfN', { n: measurements.length }) : t('pdf')} kind="ghost" disabled={pdfBusy} onPress={() => sharePdf(selected)} /></View>
+                <View style={{ flex: 1 }}><Btn title={pdfBusy ? t('archWorking') : measurements.length ? t('pdfN', { n: measurements.length }) : t('pdf')} kind="ghost" disabled={pdfBusy || !measurements.length} onPress={sharePdf} /></View>
               </View>
+              {!measurements.length && <Text style={[st.dim, { marginTop: 4, textAlign: 'right' }]}>{t('pdfNeedSaved')}</Text>}
               {!showingLive && (
                 <View style={{ marginTop: 10 }}><Btn title={t('remove')} kind="danger" onPress={() => remove(selected.id)} /></View>
               )}

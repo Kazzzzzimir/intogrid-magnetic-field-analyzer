@@ -1,5 +1,6 @@
 import type { Analysis, AnalysisOutput, Msg } from './analysis';
 import { formatNumber, type Lang } from './i18n';
+import { intogridLogoSvg } from './intogridLogo';
 
 /**
  * PDF poročilo (HTML, ki ga expo-print pretvori v PDF).
@@ -8,6 +9,7 @@ import { formatNumber, type Lang } from './i18n';
  */
 export interface ReportItem {
   label: string; // vodnik · ime
+  conductor?: string; // L1, L2, L3, N, 1–4 (za barvo v primerjavi)
   ts?: number; // čas meritve
   demo: boolean;
   result: AnalysisOutput;
@@ -17,6 +19,10 @@ const TXT = {
   sl: {
     title: 'Poročilo o meritvi magnetnega polja',
     summary: 'Povzetek meritev',
+    compare: 'Primerjava',
+    compareWave: 'Oblike toka vseh meritev (ena perioda, polje v µT, prave amplitude)',
+    imbalance: 'Neravnovesje tokov L1–L3',
+    compareNote: 'Meritve niso sočasne, zato je vsaka oblika poravnana na svoj osnovni harmonik. Primerjava amplitud velja le, če je bil telefon pri vseh na enaki razdalji in v enaki legi glede na vodnik.',
     measurement: 'Meritev',
     time: 'Čas meritve',
     created: 'Poročilo ustvarjeno',
@@ -47,6 +53,10 @@ const TXT = {
   en: {
     title: 'Magnetic field measurement report',
     summary: 'Summary',
+    compare: 'Comparison',
+    compareWave: 'Waveforms of all measurements (one period, field in µT, real amplitude)',
+    imbalance: 'Current imbalance L1–L3',
+    compareNote: 'Measurements are not simultaneous, so each waveform is aligned to its own fundamental. Amplitudes are comparable only if the phone was at the same distance and orientation to each conductor.',
     measurement: 'Measurement',
     time: 'Measured',
     created: 'Report created',
@@ -76,6 +86,10 @@ const TXT = {
   },
 };
 
+/** oznaka na osi µT: 3 mestna števila (557 / 55,7 / 5,57 / 0,557 …) */
+const axisFmt = (fmt: (v: number, d?: number) => string, v: number) =>
+  fmt(v, Math.min(4, Math.max(0, 2 - Math.floor(Math.log10(Math.max(Math.abs(v), 1e-9))))));
+
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 function dateTime(ts: number, lang: Lang) {
@@ -101,10 +115,48 @@ function waveSvg(r: Analysis, fmt: (v: number, d?: number) => string) {
   <line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="#bbb" stroke-dasharray="3 3"/>
   ${ticks.map((f) => `<line x1="${x(f * (w.length - 1))}" x2="${x(f * (w.length - 1))}" y1="${T}" y2="${H - B}" stroke="#eee"/>
   <text x="${x(f * (w.length - 1))}" y="${H - 8}" text-anchor="${f === 0 ? 'start' : f === 1 ? 'end' : 'middle'}" fill="#555">${fmt(f * per, 1)}${f === 1 ? ' ms' : ''}</text>`).join('')}
-  <text x="${L - 4}" y="${y(max / 1.1) + 4}" text-anchor="end" fill="#555">${fmt(max / 1.1, 1)}</text>
+  <text x="${L - 4}" y="${y(max / 1.1) + 4}" text-anchor="end" fill="#555">${axisFmt(fmt, max / 1.1)}</text>
   <text x="${L - 4}" y="${y(0) + 4}" text-anchor="end" fill="#555">0</text>
-  <text x="${L - 4}" y="${y(-max / 1.1) + 4}" text-anchor="end" fill="#555">${fmt(-max / 1.1, 1)}</text>
+  <text x="${L - 4}" y="${y(-max / 1.1) + 4}" text-anchor="end" fill="#555">${axisFmt(fmt, -max / 1.1)}</text>
+  <text x="${L - 4}" y="${T - 1}" text-anchor="end" fill="#555" font-size="9">µT</text>
   <path d="${path}" fill="none" stroke="#1565c0" stroke-width="1.8"/>
+</svg>`;
+}
+
+// barve vodnikov kot v aplikaciji (svetla tema): L1 rdeča, L2 zelena, L3 oranžna, N modra
+const PHASE_COLORS = ['#e0362e', '#1f9d48', '#e06a00', '#1f6feb', '#b08600', '#0f9aa3', '#d0339f', '#5f6773'];
+const colorOf = (conductor: string | undefined, i: number) => {
+  const k = ['L1', 'L2', 'L3', 'N', '1', '2', '3', '4'].indexOf(conductor ?? '');
+  return PHASE_COLORS[k >= 0 ? k : i % PHASE_COLORS.length];
+};
+
+/** primerjava: oblike toka vseh meritev na istem grafu (prave amplitude) */
+function compareSvg(series: { w: number[]; color: string }[], freq: number, fmt: (v: number, d?: number) => string) {
+  const W = 500, H = 190, L = 46, R = 8, T = 10, B = 24;
+  let max = 1e-9;
+  for (const s of series) for (const v of s.w) max = Math.max(max, Math.abs(v));
+  max *= 1.1;
+  const x = (f: number) => L + f * (W - L - R);
+  const y = (v: number) => T + ((max - v) / (2 * max)) * (H - T - B);
+  const per = 1000 / freq;
+  const ticks = [0, 0.25, 0.5, 0.75, 1];
+  const paths = series
+    .map((s) => {
+      const n = Math.max(1, s.w.length - 1);
+      const d = s.w.map((v, i) => `${i ? 'L' : 'M'}${x(i / n).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+      return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.8"/>`;
+    })
+    .join('');
+  return `<svg width="100%" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" font-size="10" font-family="Helvetica, Arial">
+  <rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="none" stroke="#ccc"/>
+  <line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="#bbb" stroke-dasharray="3 3"/>
+  ${ticks.map((f) => `<line x1="${x(f)}" x2="${x(f)}" y1="${T}" y2="${H - B}" stroke="#eee"/>
+  <text x="${x(f)}" y="${H - 8}" text-anchor="${f === 0 ? 'start' : f === 1 ? 'end' : 'middle'}" fill="#555">${fmt(f * per, 1)}${f === 1 ? ' ms' : ''}</text>`).join('')}
+  <text x="${L - 4}" y="${y(max / 1.1) + 4}" text-anchor="end" fill="#555">${axisFmt(fmt, max / 1.1)}</text>
+  <text x="${L - 4}" y="${y(0) + 4}" text-anchor="end" fill="#555">0</text>
+  <text x="${L - 4}" y="${y(-max / 1.1) + 4}" text-anchor="end" fill="#555">${axisFmt(fmt, -max / 1.1)}</text>
+  <text x="${L - 4}" y="${T - 1}" text-anchor="end" fill="#555" font-size="9">µT</text>
+  ${paths}
 </svg>`;
 }
 
@@ -145,21 +197,46 @@ export function buildReportHtml(
   const fmt = formatNumber(lang);
   const now = Date.now();
   const row = (k: string, v: string) => `<tr><td>${esc(k)}</td><td class="v">${v}</td></tr>`;
+  // glava Intogrid (samo na vrhu poročila): logotip levo, aplikacija in različica desno, rdeča črta spodaj
+  const brand = `<div class="brand">${intogridLogoSvg(18)}<div class="app"><b>Magnetni tok</b><br>${esc(version)}</div></div>`;
+
+  // primerjava: le uspešne meritve, vsaj dve
+  const okItems = items
+    .map((it, i) => ({ it, color: colorOf(it.conductor, i) }))
+    .filter((x): x is { it: ReportItem & { result: Analysis }; color: string } => x.it.result.ok);
+  let compare = '';
+  if (okItems.length >= 2) {
+    const ph = okItems.filter((x) => ['L1', 'L2', 'L3'].includes(x.it.conductor ?? ''));
+    let imb = '';
+    if (ph.length === 3) {
+      const v = ph.map((x) => x.it.result.rms);
+      const avg = (v[0] + v[1] + v[2]) / 3;
+      if (avg > 0) imb = `<p>${tx.imbalance}: <b>${fmt((100 * Math.max(...v.map((q) => Math.abs(q - avg)))) / avg, 1)} %</b></p>`;
+    }
+    compare = `<h2>${tx.compare}</h2>
+<h3>${tx.compareWave}</h3>
+<div class="legend">${okItems.map((x) => `<span><i style="background:${x.color}"></i>${esc(x.it.label)}${x.it.demo ? ' · DEMO' : ''}</span>`).join('')}</div>
+${compareSvg(okItems.map((x) => ({ w: x.it.result.waveform, color: x.color })), okItems[0].it.result.frequency, fmt)}
+${imb}
+<p class="note">${tx.compareNote}</p>`;
+  }
+  const dot = (it: ReportItem, i: number) => (compare && it.result.ok ? `<i class="dot" style="background:${colorOf(it.conductor, i)}"></i>` : '');
 
   const summary =
     items.length > 1
       ? `<h2>${tx.summary}</h2>
 <table class="grid"><tr><th>${tx.measurement}</th><th>${tx.time}</th><th>${tx.f}</th><th>${tx.thd}</th><th>${tx.crest}</th><th>RMS µT</th><th>${tx.k}</th></tr>
 ${items
-  .map((it) => {
+  .map((it, i) => {
     const r = it.result;
-    return `<tr><td>${esc(it.label)}${it.demo ? ' · DEMO' : ''}</td><td>${it.ts ? dateTime(it.ts, lang) : ''}</td>${
+    return `<tr><td>${dot(it, i)}${esc(it.label)}${it.demo ? ' · DEMO' : ''}</td><td>${it.ts ? dateTime(it.ts, lang) : ''}</td>${
       r.ok
         ? `<td>${fmt(r.frequency, 2)} Hz</td><td>${fmt(r.thdF, 1)} %</td><td>${fmt(r.crest, 2)}</td><td>${fmt(r.rms, 2)}</td><td>${fmt(r.kFactor, 2)}</td>`
         : `<td colspan="5">${esc(msgText(r.error))}</td>`
     }</tr>`;
   })
-  .join('')}</table>`
+  .join('')}</table>
+${compare}`
       : '';
 
   const pages = items.map((it, idx) => {
@@ -243,9 +320,17 @@ tr.dim td{color:#999}
 ul{margin:2px 0;padding-left:16px}
 .foot{margin-top:16px;color:#777;font-size:9px;border-top:1px solid #ddd;padding-top:4px}
 svg{display:block}
+.brand{display:flex;align-items:flex-end;justify-content:space-between;border-bottom:2px solid #cc3333;padding-bottom:6px;margin-bottom:12px}
+.brand .app{text-align:right;color:#666;font-size:9px;line-height:1.35}
+.brand .app b{color:#231f20;font-size:11px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;margin:2px 0 4px}
+.legend i,i.dot{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+i.dot{width:8px;height:8px;border-radius:4px}
+.note{color:#666;font-size:9.5px}
 </style></head><body>
+${brand}
 <h1>${tx.title}</h1>
-<div class="meta">${tx.created}: ${dateTime(now, lang)} · Magnetni tok ${esc(version)}</div>
+<div class="meta">${tx.created}: ${dateTime(now, lang)}</div>
 ${summary}
 ${pages.join('\n')}
 <div class="foot">${tx.disclaimer}</div>

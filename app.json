@@ -31,6 +31,9 @@
     "owner": "kazzzzzimir",
     "updates": {
       "url": "https://u.expo.dev/6c0dc9ba-a60b-4678-b563-f65de3fa01ce"
-    }
+    },
+    "plugins": [
+      "expo-audio"
+    ]
   }
 }
