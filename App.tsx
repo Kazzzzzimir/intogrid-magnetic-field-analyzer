@@ -1,19 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Appearance, AppState, Image, Linking, Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
+import { Alert, Appearance, Image, Linking, Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { DeviceMotion, MagnetometerUncalibrated } from 'expo-sensors';
 import { useKeepAwake } from 'expo-keep-awake';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { analyzeWithMotion, type MotionSample } from './src/motion';
-import { analyze, AUTO_FREQS, backgroundLevel, dominantDirection, icnirpRef, VFD_RANGE, type AnalysisOutput, type FreqRange, type AxisChoice, type Msg, type Sample } from './src/analysis';
+import { analyze, AUTO_FREQS, backgroundLevel, dominantDirection, icnirpRef, SMOOTH_MID, SMOOTH_OFF, SMOOTH_ON, VFD_RANGE, type AnalysisOutput, type FreqRange, type AxisChoice, type Msg, type Sample } from './src/analysis';
 import { buildCsv, buildCsvMulti } from './src/csv';
 import { computeSpectrum, resampleSpectrum } from './src/spectrum';
 import { archiveAdd, archiveDelete, archiveMotion, archiveSamples, buildBackup, importBackup, loadIndex, renameForShare, writeShareFile, type ArchiveEntry } from './src/archive';
 import * as Print from 'expo-print';
 import { buildReportHtml, type ReportItem } from './src/report';
 import { demoSamples } from './src/demo';
-import { NOISY_DT, setQuietSensor } from './src/quietSensor';
 import { type YScale, applyPalette, C, DARK, HarmonicBars, LIGHT, SpectrumPlot, TrendPlot, waveformRange, type TrendPoint, LIVE_AXES, LivePlot, liveColor, WaveformPlot, type LiveAxis } from './src/charts';
 import { I18nContext, makeI18n, useI18n, type Lang } from './src/i18n';
 
@@ -92,7 +91,7 @@ function LinLog({ value, onChange, label }: { value: YScale; onChange: (v: YScal
 const THEME_KEY = 'theme';
 const APP_VERSION = '1.0.0';
 // oznaka objave (EAS Update): po vsaki objavi se poveča, da se na telefonu vidi, ali je naložena zadnja
-const BUILD = 'b66';
+const BUILD = 'b67';
 const ICNIRP_URL = 'https://www.icnirp.org/cms/upload/publications/ICNIRPLFgdl.pdf';
 const ALIAS_URL = 'https://en.wikipedia.org/wiki/Aliasing';
 const EU_URL = 'https://eur-lex.europa.eu/eli/dir/2013/35/oj';
@@ -169,11 +168,10 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   };
 
   const [available, setAvailable] = useState<boolean | null>(null);
-  // iPhone: magnetometer je v tihem načinu le, ko telefon govori -> med merjenjem govor 1 % v zanki
-  const [quietOn, setQuietOn] = useState(true);
-  const [appActive, setAppActive] = useState(AppState.currentState === 'active');
-  // ocenjeni način senzorja iz intervala vzorčenja zadnjih 2 s (tihi ~9,9 ms, šumni ~9,8 ms)
-  const [sensorMode, setSensorMode] = useState<{ quiet: boolean; fs: number } | null>(null);
+  // način senzorja iz sprotne analize: dušen = senzor gladi vzorce (iPhone med predvajanjem zvoka),
+  // 50 Hz je oslabljen. Zato aplikacija med merjenjem ne predvaja nobenega zvoka.
+  const [sensorMode, setSensorMode] = useState<{ attenuated: boolean; hurts: boolean; fs: number } | null>(null);
+  const attRef = useRef<boolean | null>(null);
   const [live, setLive] = useState<Sample[]>([]);
   // zaporedna številka prvega vzorca v `live` (da je izbira »vsak drugi« stabilna, ko okno drsi)
   const [liveBase, setLiveBase] = useState(0);
@@ -263,7 +261,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       if (rotComp) items.push(t('rsRotComp'));
       if (streamOn) items.push(t('rsStream'));
       if (sensorWin !== 3 || sensorEvery !== 1) items.push(t('rsSensorView'));
-      if (!quietOn) items.push(t('rsQuiet'));
       if (items.length) {
         setResetNote(t('rsNote', { list: items.join('; ') }));
         noteTimer.current = setTimeout(() => setResetNote(null), 8000);
@@ -278,7 +275,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       if (streamOn) setStreamOn(false);
       if (sensorWin !== 3) setSensorWin(3);
       if (sensorEvery !== 1) setSensorEvery(1);
-      setQuietOn(true);
     }
   };
   const [infoOpen, setInfoOpen] = useState(false);
@@ -394,16 +390,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
     return () => clearInterval(id);
   }, [randomSampling, available]);
 
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', (st) => setAppActive(st === 'active'));
-    return () => sub.remove();
-  }, []);
-  useEffect(() => {
-    if (!available || !appActive || !quietOn) { setQuietSensor(false); return; }
-    setQuietSensor(true);
-    return () => setQuietSensor(false);
-  }, [available, appActive, quietOn]);
-
   // senzor
   useEffect(() => {
     let sub: { remove: () => void } | null = null;
@@ -471,8 +457,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       })
       .catch(() => setAvailable(false));
     let lastLive = 0;
-    let lastMode = 0;
-    let quietPrev: boolean | null = null;
     const timer = setInterval(() => {
       const buf = liveRef.current;
       const win = sensorWinRef.current;
@@ -486,25 +470,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
         while (i > 0 && tEnd - buf[i - 1].t <= win) i--;
         setLive(buf.slice(i));
         setLiveBase(liveTotalRef.current - buf.length + i);
-      }
-      // način senzorja: povprečni interval zadnjih 2 s; luknje štejemo kot izpuščene vzorce
-      if (Platform.OS === 'ios' && buf.length > 60 && now - lastMode >= 1000) {
-        lastMode = now;
-        const tEnd = buf[buf.length - 1].t;
-        let i = buf.length - 1;
-        while (i > 0 && tEnd - buf[i - 1].t <= 2) i--;
-        const dts: number[] = [];
-        for (let k = i + 1; k < buf.length; k++) dts.push(buf[k].t - buf[k - 1].t);
-        if (dts.length >= 50) {
-          const med = [...dts].sort((a, b) => a - b)[dts.length >> 1];
-          let cnt = 0;
-          for (const d of dts) cnt += d > 1.5 * med ? Math.round(d / med) : 1;
-          const dt = (tEnd - buf[i].t) / cnt;
-          // histereza ±0,01 ms okoli meje
-          const quiet = quietPrev === null ? dt >= NOISY_DT : quietPrev ? dt > NOISY_DT - 0.00001 : dt > NOISY_DT + 0.00001;
-          quietPrev = quiet;
-          setSensorMode({ quiet, fs: 1 / dt });
-        }
       }
       const r = recRef.current;
       if (r && r.start !== null && r.samples.length) setRecProgress((r.samples[r.samples.length - 1].t - r.start) / r.duration);
@@ -537,6 +502,14 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           const motion = motionFor(motionRef.current, samples);
           const result = analyzeWithMotion(samples, motion, liveAxis, nomArg, rotCompRef.current);
           setLiveMeas({ id: LIVE_ID, label: '', samples, axis: liveAxis, nominal: nomArg, result, demo: false, ...(motion ? { motion } : {}) });
+          // način senzorja po zadnjih ~3 s (s histerezo)
+          const sm = result.ok ? result.quality.smoothing : undefined;
+          if (result.ok && sm) {
+            const prev = attRef.current;
+            const att = prev === null ? sm.recent > SMOOTH_MID : prev ? sm.recent > SMOOTH_OFF : sm.recent > SMOOTH_ON;
+            attRef.current = att;
+            setSensorMode({ attenuated: att, hurts: sm.hurts, fs: result.sampleRate });
+          }
           if (result.ok) {
             const now = Date.now() / 1000;
             setTrend((prev) => [...prev.filter((q) => now - q.t <= 600), { t: now, thd: result.thdF, rms: result.rms }]);
@@ -962,17 +935,14 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
               {showAxes.a && (
                 <Text style={[st.dim, { marginTop: 4 }]}>{t('autoHint')}{autoAxisName ? ` (${t('mostly', { a: autoAxisName })})` : ''}.</Text>
               )}
-              {sensorMode && (
-                <Text style={[st.dim, { marginTop: 4 }, !sensorMode.quiet && { color: C.warn }]}>
-                  {t('sensorMode')}: <Text style={{ fontWeight: '700', color: sensorMode.quiet ? C.text : C.warn }}>{sensorMode.quiet ? t('modeQuiet') : t('modeNoisy')}</Text>
+              {liveMode && sensorMode && (
+                <Text style={[st.dim, { marginTop: 4 }, sensorMode.attenuated && sensorMode.hurts && { color: C.warn }]}>
+                  {t('sensorMode')}: <Text style={{ fontWeight: '700', color: sensorMode.attenuated && sensorMode.hurts ? C.warn : C.text }}>{sensorMode.attenuated ? t('modeAttenuated') : t('modeNormal')}</Text>
                   {` (${fmt(sensorMode.fs, 1)} Hz${liveMeas?.result.ok ? ` · ${t('noiseShort')} ${fmt(liveMeas.result.quality.noise, 3)} µT` : ''})`}
+                  {/* pri ~50 Hz vzorčenju se 50 Hz preslika blizu 0 Hz: glajenje ga ne oslabi */}
+                  {sensorMode.attenuated && sensorMode.hurts ? `. ${t('attenuatedHint')}` : ''}
                 </Text>
               )}
-              {adv && Platform.OS === 'ios' && (<>
-              <Text style={st.label}>{t('quietLabel')}</Text>
-              <Seg options={[1, 0]} value={quietOn ? 1 : 0} onChange={(v) => setQuietOn(v === 1)} labels={(v) => (v ? t('on') : t('off'))} />
-              <Text style={[st.dim, { marginTop: 4 }]}>{t('quietHint')}</Text>
-              </>)}
               {adv && (<>
               <Text style={st.label}>{t('sensorWin')}</Text>
               <Seg options={SENSOR_WINDOWS} value={sensorWin} onChange={setSensorWin} labels={(v) => `${v} s`} />

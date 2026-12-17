@@ -72,6 +72,13 @@ export interface Analysis {
     tracked: boolean;
     mirrorWarning: boolean;
     warnings: Msg[];
+    /**
+     * Glajenje senzorja (dušen način): korelacija zaporednih razlik šuma, bel šum −0,5, zglajen ≈ 0.
+     * r1 = celotna meritev, recent = zadnjih ~300 vzorcev (~3 s), frac = delež meritve v dušenem načinu,
+     * hurts = glajenje oslabi osnovni harmonik (njegova zrcalna frekvenca je nad fs/4; pri ~100 Hz
+     * vzorčenju da, pri ~50 Hz ne, ker se 50 Hz preslika blizu 0 Hz). Manjka pri starejših rezultatih.
+     */
+    smoothing?: { r1: number; recent: number; frac: number; hurts: boolean };
   };
 }
 
@@ -79,7 +86,7 @@ export interface Analysis {
 export type MsgKey =
   | 'err.fewSamples' | 'err.tooShort' | 'err.fitFailed' | 'err.noCurrent'
   | 'w.coverage' | 'w.harmonics' | 'w.clip' | 'w.autoAmbiguous' | 'w.mirror' | 'w.weak' | 'w.badFit' | 'w.trackingWeak' | 'w.noTracking'
-  | 'w.rotation' | 'w.rotationComp' | 'w.moved';
+  | 'w.rotation' | 'w.rotationComp' | 'w.moved' | 'w.attenuated';
 export interface Msg { key: MsgKey; p?: Record<string, number> }
 
 export type AnalysisOutput = Analysis | { ok: false; error: Msg };
@@ -98,6 +105,41 @@ export interface MotionInfo {
 
 const TWO_PI = 2 * Math.PI;
 const frac = (v: number) => v - Math.floor(v);
+
+/**
+ * Glajenje senzorja: iPhone med predvajanjem zvoka (in ~5 s po njem) povpreči zaporedne vzorce
+ * magnetometra. Izhod je tišji, a frekvence blizu fs/2 – pri ~100 Hz vzorčenju ravno 50 Hz – so
+ * močno oslabljene, zato so izmerjene vrednosti prenizke. Prepoznamo ga po barvi šuma: zaporedne
+ * razlike belega šuma so korelirane −0,5, zglajenega ≈ 0. Nad SMOOTH_ON je senzor dušen, pod
+ * SMOOTH_OFF spet normalen (histereza); SMOOTH_MID loči bloke pri oceni deleža.
+ */
+export const SMOOTH_ON = -0.27;
+export const SMOOTH_OFF = -0.36;
+export const SMOOTH_MID = -0.3;
+/** blok za oceno: toliko zaporednih vzorcev (pri ~100 Hz ~1,5 s); najmanj toliko razlik v bloku */
+const SMOOTH_BLOCK = 150;
+const SMOOTH_MIN = 80;
+
+/** Lastni vektor 3×3 simetrične matrike [xx, yy, zz, xy, xz, yz] z najmanjšo lastno vrednostjo. */
+function minEigVec3(C: number[]): [number, number, number] {
+  // potenčna metoda na tr·I − C: njen največji lastni vektor je najmanjši vektor C
+  const tr = C[0] + C[1] + C[2];
+  const B = [tr - C[0], tr - C[1], tr - C[2], -C[3], -C[4], -C[5]];
+  const dmin = Math.min(C[0], C[1], C[2]);
+  let v: number[] = [C[0], C[1], C[2]].map((d) => (d === dmin ? 1 : 0.3));
+  for (let it = 0; it < 200; it++) {
+    const nv = [
+      B[0] * v[0] + B[3] * v[1] + B[4] * v[2],
+      B[3] * v[0] + B[1] * v[1] + B[5] * v[2],
+      B[4] * v[0] + B[5] * v[1] + B[2] * v[2],
+    ];
+    const len = Math.hypot(nv[0], nv[1], nv[2]);
+    if (!(len > 0)) break;
+    v = nv.map((q) => q / len);
+  }
+  const len = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / len, v[1] / len, v[2] / len];
+}
 
 function median(a: number[]): number {
   const s = [...a].sort((p, q) => p - q);
@@ -547,6 +589,80 @@ function analyzeCore(raw: Sample[], axis: AxisChoice, nominalIn: number | number
   const noise = Math.sqrt(ssRes / Math.max(1, N - D));
   const r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
 
+  // 6b) Glajenje senzorja (glej SMOOTH_ON). Šum gledamo v smeri z najmanj izmeničnega polja in po
+  //     odštetem harmonskem modelu (vse tri osi z isto fazo), da ocene ne pokvari močan tok.
+  let smoothing: { r1: number; recent: number; frac: number; hurts: boolean } | undefined;
+  {
+    const h = Math.min(H, 9);
+    const Dm = 2 * h + 2;
+    const M = new Float64Array(Dm * Dm);
+    const bx = new Float64Array(Dm), by = new Float64Array(Dm), bz = new Float64Array(Dm);
+    for (let i = 0; i < N; i++) {
+      fillBasis(theta[i], i, h);
+      for (let a = 0; a < Dm; a++) {
+        const va = bv[a];
+        bx[a] += va * dx[i]; by[a] += va * dy[i]; bz[a] += va * dz[i];
+        for (let b = a; b < Dm; b++) M[a * Dm + b] += va * bv[b];
+      }
+    }
+    const cx = solveSPD(M, bx, Dm), cy = solveSPD(M, by, Dm), cz = solveSPD(M, bz, Dm);
+    if (cx && cy && cz) {
+      const Cm = [0, 0, 0, 0, 0, 0];
+      for (let a = 2; a < Dm; a++) {
+        Cm[0] += cx[a] * cx[a]; Cm[1] += cy[a] * cy[a]; Cm[2] += cz[a] * cz[a];
+        Cm[3] += cx[a] * cy[a]; Cm[4] += cx[a] * cz[a]; Cm[5] += cy[a] * cz[a];
+      }
+      const nv = minEigVec3(Cm);
+      const cn = new Float64Array(Dm);
+      for (let a = 0; a < Dm; a++) cn[a] = nv[0] * cx[a] + nv[1] * cy[a] + nv[2] * cz[a];
+      const res = new Float64Array(N);
+      for (let i = 0; i < N; i++) {
+        fillBasis(theta[i], i, h);
+        let v = 0;
+        for (let a = 0; a < Dm; a++) v += cn[a] * bv[a];
+        res[i] = nv[0] * dx[i] + nv[1] * dy[i] + nv[2] * dz[i] - v;
+      }
+      // bloki od konca nazaj: prvi blok je zadnjih SMOOTH_BLOCK vzorcev
+      const blockR1: number[] = [], blockW: number[] = [], blockNum: number[] = [], blockDen: number[] = [];
+      let totNum = 0, totDen = 0;
+      let end = N;
+      while (end > 2) {
+        const start = Math.max(0, end - SMOOTH_BLOCK);
+        // razlike znotraj bloka; čez vrzel (izpuščeni vzorci, preklop načina) ne
+        const dv: number[] = [];
+        for (let i = start + 1; i < end; i++) dv.push(t[i] - t[i - 1] > 1.5 * dtMed ? NaN : res[i] - res[i - 1]);
+        const valid = dv.filter((v) => Number.isFinite(v));
+        if (valid.length >= SMOOTH_MIN) {
+          // povprečje odstrani počasno lezenje, omejitev posamezne konice (premik, rob)
+          let mean = 0;
+          for (const v of valid) mean += v;
+          mean /= valid.length;
+          const lim = 4 * median(valid.map((v) => Math.abs(v - mean))) || Infinity;
+          let num = 0, den = 0, prev = NaN;
+          for (const v of dv) {
+            if (!Number.isFinite(v)) { prev = NaN; continue; }
+            const c = Math.max(-lim, Math.min(lim, v - mean));
+            den += c * c;
+            if (Number.isFinite(prev)) num += c * prev;
+            prev = c;
+          }
+          if (den > 0) { blockR1.push(num / den); blockW.push(valid.length); blockNum.push(num); blockDen.push(den); totNum += num; totDen += den; }
+        }
+        end = start;
+      }
+      if (blockR1.length && totDen > 0) {
+        let wAll = 0, wOn = 0;
+        blockR1.forEach((r, j) => { wAll += blockW[j]; if (r > SMOOTH_MID) wOn += blockW[j]; });
+        const alias = Math.abs(frequency - Math.round(frequency / sampleRate) * sampleRate);
+        // trenutno stanje: zadnja dva bloka skupaj (manj naključnega preklapljanja)
+        const k = Math.min(2, blockR1.length);
+        let rn = 0, rd = 0;
+        for (let j = 0; j < k; j++) { rn += blockNum[j]; rd += blockDen[j]; }
+        smoothing = { r1: totNum / totDen, recent: rn / rd, frac: wOn / wAll, hurts: alias > 0.25 * sampleRate };
+      }
+    }
+  }
+
   const amp: number[] = [], psiK: number[] = [];
   for (let k = 1; k <= H; k++) {
     const a = sol[2 * k], b = sol[2 * k + 1];
@@ -645,6 +761,7 @@ function analyzeCore(raw: Sample[], axis: AxisChoice, nominalIn: number | number
   else if (H >= 7 && !segsCovered && T >= 8) warnings.push({ key: 'w.trackingWeak' });
   if (!tracked) warnings.push({ key: 'w.noTracking' });
   if (clipped) warnings.push({ key: 'w.clip' });
+  if (smoothing && smoothing.hurts && smoothing.frac >= 0.1) warnings.push({ key: 'w.attenuated', p: { pct: Math.round(smoothing.frac * 100) } });
 
   return {
     ok: true,
@@ -659,7 +776,7 @@ function analyzeCore(raw: Sample[], axis: AxisChoice, nominalIn: number | number
     kFactor: kNum / sumSq,
     waveform, points, phaseRef,
     ...(wantFit ? { acFit: { t: acT, v: acV } } : {}),
-    quality: { coverage, r2, noise, snrDb, driftCycles, tracked, mirrorWarning, warnings },
+    quality: { coverage, r2, noise, snrDb, driftCycles, tracked, mirrorWarning, warnings, ...(smoothing ? { smoothing } : {}) },
   };
 }
 
