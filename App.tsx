@@ -91,7 +91,7 @@ function LinLog({ value, onChange, label }: { value: YScale; onChange: (v: YScal
 const THEME_KEY = 'theme';
 const APP_VERSION = '1.0.0';
 // oznaka objave (EAS Update): po vsaki objavi se poveča, da se na telefonu vidi, ali je naložena zadnja
-const BUILD = 'b67';
+const BUILD = 'b68';
 const ICNIRP_URL = 'https://www.icnirp.org/cms/upload/publications/ICNIRPLFgdl.pdf';
 const ALIAS_URL = 'https://en.wikipedia.org/wiki/Aliasing';
 const EU_URL = 'https://eur-lex.europa.eu/eli/dir/2013/35/oj';
@@ -371,13 +371,14 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
     addMeasurement(r.samples, r.label, r.nominal, false, r.name, motionFor(motionRef.current, r.samples));
   }, [addMeasurement]);
 
-  // naključno vzorčenje: interval senzorja se stalno naključno spreminja (eksperimentalno;
-  // iOS ga ne upošteva nujno natančno, zato se uporabljajo dejanski časovni žigi vzorcev)
+  // naključno vzorčenje: interval senzorja se stalno naključno spreminja (eksperimentalno, le Android).
+  // iPhone vzorči na stalni mreži senzorja (~102 Hz): drug interval le izpušča vzorce, časi ostanejo
+  // na mreži (izmerjeno 19. 12. 2026), zato na iOS izbire ni.
   const [randomSampling, setRandomSampling] = useState(false);
   useEffect(() => {
     if (!available) return;
     const ios = Platform.OS === 'ios';
-    if (!randomSampling) {
+    if (!randomSampling || ios) {
       MagnetometerUncalibrated.setUpdateInterval(ios ? 0.001 : 5);
       return;
     }
@@ -972,13 +973,17 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
                 </Pressable>
               </View>
               <Text style={st.label}>{t('sampling')}</Text>
-              <Seg
-                options={['uniform', 'random'] as ('uniform' | 'random')[]}
-                value={randomSampling ? 'random' : 'uniform'}
-                onChange={(v) => setRandomSampling(v === 'random')}
-                labels={(v) => (v === 'uniform' ? t('samplingUniform') : t('samplingRandom'))}
-              />
-              <Text style={[st.dim, { marginTop: 4 }]}>{t('samplingNote')}</Text>
+              {Platform.OS === 'ios' ? (
+                <Text style={[st.dim, { marginTop: 4 }]}>{t('samplingIos')}</Text>
+              ) : (<>
+                <Seg
+                  options={['uniform', 'random'] as ('uniform' | 'random')[]}
+                  value={randomSampling ? 'random' : 'uniform'}
+                  onChange={(v) => setRandomSampling(v === 'random')}
+                  labels={(v) => (v === 'uniform' ? t('samplingUniform') : t('samplingRandom'))}
+                />
+                <Text style={[st.dim, { marginTop: 4 }]}>{t('samplingNote')}</Text>
+              </>)}
               {!singleAxis && (
                 <Text style={[st.dim, { marginTop: 4 }]}>{t('centerHint')}</Text>
               )}
