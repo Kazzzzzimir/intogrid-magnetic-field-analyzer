@@ -63,7 +63,7 @@ export function applyPalette(pal: Palette) {
 const pathOf = (xs: number[], ys: number[]) =>
   xs.map((x, i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${ys[i].toFixed(1)}`).join('');
 
-const niceMax = (v: number) => {
+export const niceMax = (v: number) => {
   if (!(v > 0)) return 1;
   const p = Math.pow(10, Math.floor(Math.log10(v)));
   for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p;

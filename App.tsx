@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Appearance, Image, Linking, Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -6,13 +6,15 @@ import { DeviceMotion, MagnetometerUncalibrated } from 'expo-sensors';
 import { useKeepAwake } from 'expo-keep-awake';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { analyzeWithMotion, type MotionSample } from './src/motion';
-import { analyze, AUTO_FREQS, backgroundLevel, dominantDirection, icnirpRef, SMOOTH_MID, SMOOTH_OFF, SMOOTH_ON, VFD_RANGE, type AnalysisOutput, type FreqRange, type AxisChoice, type Msg, type Sample } from './src/analysis';
+import { analyze, AUTO_FREQS, backgroundLevel, dominantDirection, icnirpRef, SMOOTH_MID, SMOOTH_OFF, SMOOTH_ON, VFD_RANGE, type AnalysisOutput, type FreqRange, type AxisChoice, type Msg, type Sample, type SpaceField } from './src/analysis';
 import { buildCsv, buildCsvMulti } from './src/csv';
 import { computeSpectrum, resampleSpectrum } from './src/spectrum';
 import { archiveAdd, archiveDelete, archiveMotion, archiveSamples, buildBackup, importBackup, loadIndex, renameForShare, writeShareFile, type ArchiveEntry } from './src/archive';
 import * as Print from 'expo-print';
 import { buildReportHtml, type ReportItem } from './src/report';
 import { demoSamples } from './src/demo';
+import { Field3DPlot, spaceScale } from './src/field3d';
+import { dragView, VIEWS, type View3, type ViewName } from './src/view3d';
 import { type YScale, applyPalette, C, DARK, HarmonicBars, LIGHT, SpectrumPlot, TrendPlot, waveformRange, type TrendPoint, LIVE_AXES, LivePlot, liveColor, WaveformPlot, type LiveAxis } from './src/charts';
 import { I18nContext, makeI18n, useI18n, type Lang } from './src/i18n';
 
@@ -91,7 +93,7 @@ function LinLog({ value, onChange, label }: { value: YScale; onChange: (v: YScal
 const THEME_KEY = 'theme';
 const APP_VERSION = '1.0.0';
 // oznaka objave (EAS Update): po vsaki objavi se poveča, da se na telefonu vidi, ali je naložena zadnja
-const BUILD = 'b68';
+const BUILD = 'b69';
 const ICNIRP_URL = 'https://www.icnirp.org/cms/upload/publications/ICNIRPLFgdl.pdf';
 const ALIAS_URL = 'https://en.wikipedia.org/wiki/Aliasing';
 const EU_URL = 'https://eur-lex.europa.eu/eli/dir/2013/35/oj';
@@ -151,6 +153,71 @@ function Btn({ title, onPress, kind = 'primary', disabled }: { title: string; on
     </Pressable>
   );
 }
+
+/** zaklep drsenja strani, dokler prst vrti 3D prikaz (sicer iOS dotik prevzame za drsenje) */
+const ScrollLock = createContext<(locked: boolean) => void>(() => {});
+
+/** Glavni drsni pogled. Zaklep je stanje tukaj, zato se ob njem vsebina ne izriše znova. */
+function MainScroll({ children }: { children: React.ReactNode }) {
+  const [locked, setLocked] = useState(false);
+  return (
+    <ScrollLock.Provider value={setLocked}>
+      <ScrollView contentContainerStyle={st.scroll} scrollEnabled={!locked}>{children}</ScrollView>
+    </ScrollLock.Provider>
+  );
+}
+
+// zadnji pogled ostane tudi, če kartica vmes izgine (npr. ob neuspelem izračunu)
+let lastView: View3 = VIEWS.iso;
+
+/**
+ * Vrtljiv 3D prikaz polja: poteg prsta ali gumbi za stalne poglede. memo: v živo se zaslon osvežuje
+ * večkrat na sekundo, ta kartica pa le ob novem izračunu (ob menjavi teme jo zamenja `key`).
+ */
+const SpaceCard = React.memo(function SpaceCard({ space, width }: { space: SpaceField; width: number }) {
+  const { t, fmt } = useI18n();
+  const lockScroll = useContext(ScrollLock);
+  const [view, setView] = useState<View3>(lastView);
+  const last = useRef<{ id: string; x: number; y: number } | null>(null);
+  useEffect(() => () => lockScroll(false), [lockScroll]);
+  const show = (v: View3) => { lastView = v; setView(v); };
+  const end = () => { last.current = null; lockScroll(false); };
+  const preset = (Object.keys(VIEWS) as ViewName[]).find((k) => VIEWS[k].yaw === view.yaw && VIEWS[k].pitch === view.pitch);
+  const names: Record<ViewName, string> = { iso: t('viewIso'), front: t('viewFront'), side: t('viewSide'), top: t('viewTop') };
+  const max = spaceScale(space);
+  return (
+    <Card title={t('spaceCard')} right={<Text style={st.dim}>{t('spaceScale', { v: fmt(max, max < 10 && max % 1 ? 1 : 0) })}</Text>}>
+      <View
+        onStartShouldSetResponder={() => true}
+        onMoveShouldSetResponder={() => true}
+        onResponderTerminationRequest={() => false}
+        onResponderGrant={(e) => {
+          lockScroll(true);
+          last.current = { id: String(e.nativeEvent.identifier), x: e.nativeEvent.pageX, y: e.nativeEvent.pageY };
+        }}
+        onResponderMove={(e) => {
+          const { identifier, pageX: x, pageY: y } = e.nativeEvent;
+          const id = String(identifier);
+          // drug prst: nadaljuj od njegove lege, brez skoka
+          if (last.current?.id === id) show(dragView(view, x - last.current.x, y - last.current.y));
+          last.current = { id, x, y };
+        }}
+        onResponderRelease={end}
+        onResponderTerminate={end}
+      >
+        <View style={{ pointerEvents: 'none' }}>
+          <Field3DPlot space={space} view={view} width={width} height={Math.min(320, Math.round(width * 0.86))} />
+        </View>
+      </View>
+      <Seg options={Object.keys(VIEWS) as ViewName[]} value={preset ?? ('' as ViewName)} onChange={(k) => show(VIEWS[k])} labels={(k) => names[k]} />
+      <View style={[st.metrics, { marginTop: 8 }]}>
+        <Metric label={t('spacePeak')} value={fmt(space.peak, 1)} unit="µT" />
+        <Metric label={t('spaceRatio')} value={fmt(space.ratio * 100, 0)} unit="%" />
+      </View>
+      <Text style={[st.dim, { marginTop: 4 }]}>{t('spaceHint')}</Text>
+    </Card>
+  );
+});
 
 function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (l: Lang) => void; theme: Theme; setTheme: (t: Theme) => void }) {
   useKeepAwake();
@@ -803,7 +870,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   return (
     <SafeAreaView style={st.safe} edges={['top', 'left', 'right']}>
       <StatusBar style={theme === 'dark' ? 'light' : 'dark'} />
-      <ScrollView contentContainerStyle={st.scroll}>
+      <MainScroll>
         <View style={st.headRow}>
           <Image source={LOGO[theme]} style={st.logo} resizeMode="contain" accessibilityLabel="Intogrid" />
           <View style={st.headBtns}>
@@ -1383,6 +1450,8 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
               })()}
             </Card>
 
+            {adv && res.space && <SpaceCard key={theme} space={res.space} width={chartW} />}
+
             {adv && showingLive && trend.length > 1 && (
               <Card title={t('trend')} right={<Text style={st.dim}><Text style={{ color: C.accentText, fontWeight: '600' }}>━ RMS µT</Text>{'   '}<Text style={{ color: C.z, fontWeight: '600' }}>━ THD %</Text></Text>}>
                 <TrendPlot data={trend} width={chartW} height={140} decimalComma={lang === 'sl'} scale={scales.trend} />
@@ -1525,7 +1594,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
 
         <Text style={[st.dim, { textAlign: 'center', marginTop: 8 }]}>{t('footer')}</Text>
         <Text style={[st.dim, { textAlign: 'center', marginTop: 4, fontSize: 11 }]}>{`v${APP_VERSION} · ${BUILD}`}</Text>
-      </ScrollView>
+      </MainScroll>
     </SafeAreaView>
   );
 }

@@ -16,6 +16,23 @@ export interface Harmonic {
   significant: boolean; // nad pragom šuma
 }
 
+/**
+ * Izmenično polje v prostoru (µT, osi telefona: x desno, y proti vrhu, z iz zaslona).
+ * Statično polje ni vključeno: v surovih podatkih je tudi neznan odmik magnetov v telefonu.
+ */
+export interface SpaceField {
+  /** pot konice vektorja v eni periodi (ista faza in harmoniki kot `waveform`) */
+  loop: [number, number, number][];
+  /** izmerjeni vzorci brez srednje vrednosti in lezenja */
+  points: [number, number, number][];
+  /** največja dolžina vektorja */
+  peak: number;
+  /** smer daljše osi elipse osnovnega harmonika (enotski vektor) */
+  axis: [number, number, number];
+  /** krajša / daljša os elipse osnovnega harmonika: 0 = polje niha po premici, 1 = kroži */
+  ratio: number;
+}
+
 export interface Analysis {
   ok: true;
   nSamples: number;
@@ -63,6 +80,8 @@ export interface Analysis {
   acFit?: { t: number[]; v: number[] };
   /** gibanje telefona med meritvijo (če je bilo posneto) */
   motion?: MotionInfo;
+  /** polje v prostoru za 3D prikaz */
+  space?: SpaceField;
   quality: {
     coverage: number; // 0..1 pokritost faze
     r2: number;
@@ -469,7 +488,7 @@ function analyzeCore(raw: Sample[], axis: AxisChoice, nominalIn: number | number
       for (let a = 0; a < D; a++) v += sol[a] * bv[a];
       ssRes += (s[i] - v) * (s[i] - v);
     }
-    return { sol, ssRes };
+    return { sol, ssRes, M };
   };
   const theta = new Float64Array(N);
   for (let i = 0; i < N; i++) theta[i] = TWO_PI * cyc[i];
@@ -694,6 +713,49 @@ function analyzeCore(raw: Sample[], axis: AxisChoice, nominalIn: number | number
     points.push({ phase: ph, value: s[i] - sol[0] - sol[1] * (t[i] / T - 0.5) });
   }
 
+  // 7b) Polje v prostoru: isti model za vsako os posebej. Matrika je že izračunana, nove so le desne
+  //     strani, zato je projekcija poti na izbrano smer natanko enaka krivulji `waveform`.
+  let space: SpaceField | undefined;
+  {
+    const rx = new Float64Array(D), ry = new Float64Array(D), rz = new Float64Array(D);
+    for (let i = 0; i < N; i++) {
+      fillBasis(theta[i], i, H);
+      for (let a = 0; a < D; a++) { rx[a] += bv[a] * dx[i]; ry[a] += bv[a] * dy[i]; rz[a] += bv[a] * dz[i]; }
+    }
+    const cx = solveSPD(final.M, rx, D), cy = solveSPD(final.M, ry, D), cz = solveSPD(final.M, rz, D);
+    if (cx && cy && cz) {
+      const loop: [number, number, number][] = [];
+      let pk = 0;
+      for (let j = 0; j < WN; j++) {
+        const th = (TWO_PI * j) / WN - Math.PI / 2 + psiK[0];
+        const v: [number, number, number] = [0, 0, 0];
+        for (let k = 1; k <= H; k++) {
+          const c = Math.cos(k * th), sn = Math.sin(k * th);
+          v[0] += cx[2 * k] * c + cx[2 * k + 1] * sn;
+          v[1] += cy[2 * k] * c + cy[2 * k + 1] * sn;
+          v[2] += cz[2 * k] * c + cz[2 * k + 1] * sn;
+        }
+        pk = Math.max(pk, Math.hypot(v[0], v[1], v[2]));
+        loop.push(v);
+      }
+      // elipsa osnovnega harmonika a·cos θ + b·sin θ
+      const a = [cx[2], cy[2], cz[2]], b = [cx[3], cy[3], cz[3]];
+      const aa = a[0] * a[0] + a[1] * a[1] + a[2] * a[2], bb = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+      const ab = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      const root = Math.sqrt((aa - bb) * (aa - bb) + 4 * ab * ab);
+      const major = (aa + bb + root) / 2, minor = Math.max(0, (aa + bb - root) / 2);
+      const ph = 0.5 * Math.atan2(2 * ab, aa - bb);
+      const m = a.map((q, i) => (q * Math.cos(ph) + b[i] * Math.sin(ph)) / Math.sqrt(major || 1));
+      const st3 = Math.max(1, Math.floor(N / 240));
+      const pts: [number, number, number][] = [];
+      for (let i = 0; i < N; i += st3) {
+        const u = t[i] / T - 0.5;
+        pts.push([dx[i] - cx[0] - cx[1] * u, dy[i] - cy[0] - cy[1] * u, dz[i] - cz[0] - cz[1] * u]);
+      }
+      space = { loop, points: pts, peak: pk, axis: [m[0], m[1], m[2]], ratio: major > 0 ? Math.sqrt(minor / major) : 0 };
+    }
+  }
+
   // fazna referenca: ostanek (surova projekcija − harmonski del) je ≈ premica → ničelna raven
   let rt = 0, rv = 0, rtt = 0, rtv = 0;
   const acT: number[] = [], acV: number[] = [];
@@ -774,7 +836,7 @@ function analyzeCore(raw: Sample[], axis: AxisChoice, nominalIn: number | number
     thdOdd: (100 * Math.sqrt(sumOdd)) / A1,
     thdEven: (100 * Math.sqrt(sumEven)) / A1,
     kFactor: kNum / sumSq,
-    waveform, points, phaseRef,
+    waveform, points, phaseRef, space,
     ...(wantFit ? { acFit: { t: acT, v: acV } } : {}),
     quality: { coverage, r2, noise, snrDb, driftCycles, tracked, mirrorWarning, warnings, ...(smoothing ? { smoothing } : {}) },
   };
