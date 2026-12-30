@@ -746,7 +746,7 @@ function analyzeCore(raw: Sample[], axis: AxisChoice, nominalIn: number | number
       const major = (aa + bb + root) / 2, minor = Math.max(0, (aa + bb - root) / 2);
       const ph = 0.5 * Math.atan2(2 * ab, aa - bb);
       const m = a.map((q, i) => (q * Math.cos(ph) + b[i] * Math.sin(ph)) / Math.sqrt(major || 1));
-      const st3 = Math.max(1, Math.floor(N / 240));
+      const st3 = Math.max(1, Math.ceil(N / 2500));
       const pts: [number, number, number][] = [];
       for (let i = 0; i < N; i += st3) {
         const u = t[i] / T - 0.5;

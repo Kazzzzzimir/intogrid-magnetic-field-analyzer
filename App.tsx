@@ -13,9 +13,13 @@ import { archiveAdd, archiveDelete, archiveMotion, archiveSamples, buildBackup, 
 import * as Print from 'expo-print';
 import { buildReportHtml, type ReportItem } from './src/report';
 import { demoSamples } from './src/demo';
-import { Field3DPlot, spaceScale } from './src/field3d';
+import { Field3D, spaceScale, type SpaceBg } from './src/field3d';
+import { heatColor, HEAT_DARK, HEAT_LIGHT } from './src/heat3d';
+import { backgroundCov, backgroundField, backgroundIn, covRms, type Cov } from './src/background';
+import { quickSpace, QuickTracker } from './src/quickfield';
+import { railCurrents, RailRecorder, railResolution, type RailPass, type RailPoint, type Vec } from './src/railway';
 import { dragView, VIEWS, type View3, type ViewName } from './src/view3d';
-import { type YScale, applyPalette, C, DARK, HarmonicBars, LIGHT, SpectrumPlot, TrendPlot, waveformRange, type TrendPoint, LIVE_AXES, LivePlot, liveColor, WaveformPlot, type LiveAxis } from './src/charts';
+import { type YScale, applyPalette, C, DARK, HarmonicBars, LIGHT, SpectrumPlot, TrendPlot, waveformRange, type TrendPoint, LIVE_AXES, LivePlot, liveColor, RailPlacement, RailPlot, type RailPlotPoint, WaveformPlot, type LiveAxis } from './src/charts';
 import { I18nContext, makeI18n, useI18n, type Lang } from './src/i18n';
 
 type FreqMode = 'auto' | 50 | 60 | 'vfd' | 'p';
@@ -52,8 +56,9 @@ const sameSlot = (a: Measurement, label: string, name: string) => !a.fromArchive
 /** okno prikaza na kartici Senzor (s); daljše pokaže upočasnjeno obliko (stroboskopski učinek) */
 const SENSOR_WINDOWS = [3, 10, 30];
 const SENSOR_WIN_KEY = 'sensorWin';
-const SENSOR_EVERY_KEY = 'sensorEvery';
-const ZOOMS = [1, 2, 5, 10, 20, 50, 100];
+/** povečava navpične skale grafa senzorja; pod 1 je skala širša od samodejne */
+const ZOOMS = [0.01, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100];
+const ZOOM_1 = ZOOMS.indexOf(1);
 const DURATIONS = [5, 10, 15, 30, 60];
 const LANG_KEY = 'lang';
 const SAVED_KEY = 'savedMeasurements.v1';
@@ -61,6 +66,14 @@ const ADV_KEY = 'advanced';
 const SCALE_KEY = 'yScale.v1';
 const STREAM_KEY = 'streamDots.v2';
 const ROTCOMP_KEY = 'rotComp';
+const RAIL_KEY = 'railGeometry.v1';
+const TAB_KEY = 'tab.v1';
+/** side margin of the page; the whole top part has the same sizes as in Vibration analyzer (style.css) */
+const PAGE_PAD = 12;
+/** tabs of the main screen: measurement, field and current, 3D field, spectrum, railway current */
+const TABS = ['measure', 'field', 'space', 'spec', 'rail'] as const;
+type Tab = (typeof TABS)[number];
+const TAB_LABEL = { measure: 'tabMeasure', field: 'tabField', space: 'tabSpace', spec: 'tabSpec', rail: 'tabRail' } as const;
 /** senzor gibanja: interval (ms); ~30 Hz zadošča za gibe roke in malo obremeni telefon */
 const MOTION_MS = 33;
 /** gibanje v časovnem oknu vzorcev (z malo roba) */
@@ -72,6 +85,8 @@ const motionFor = (motion: MotionSample[], samples: Sample[]): MotionSample[] | 
 };
 /** koliko sekund novih vzorcev kaže tekoči izris */
 const STREAM_SECONDS = 2;
+/** ozadje se snema enako dolgo kot meritev, a največ toliko sekund */
+const BG_MAX_SECONDS = 10;
 type ScaleSet = { trend: YScale; harm: YScale; spec: YScale };
 const SCALE_DEF: ScaleSet = { trend: 'lin', harm: 'lin', spec: 'log' };
 
@@ -93,7 +108,7 @@ function LinLog({ value, onChange, label }: { value: YScale; onChange: (v: YScal
 const THEME_KEY = 'theme';
 const APP_VERSION = '1.0.0';
 // oznaka objave (EAS Update): po vsaki objavi se poveča, da se na telefonu vidi, ali je naložena zadnja
-const BUILD = 'b69';
+const BUILD = 'b76';
 const ICNIRP_URL = 'https://www.icnirp.org/cms/upload/publications/ICNIRPLFgdl.pdf';
 const ALIAS_URL = 'https://en.wikipedia.org/wiki/Aliasing';
 const EU_URL = 'https://eur-lex.europa.eu/eli/dir/2013/35/oj';
@@ -112,6 +127,22 @@ function Seg<T extends string | number>({ options, value, onChange, labels }: {
       {options.map((o) => (
         <Pressable key={String(o)} onPress={() => onChange(o)} style={[st.segItem, o === value && st.segOn]}>
           <Text style={[st.segText, o === value && st.segTextOn]}>{labels ? labels(o) : String(o)}</Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+/** row of tabs under the title; dot marks a tab that keeps recording in the background */
+function TabBar({ tab, onChange, dot }: { tab: Tab; onChange: (t: Tab) => void; dot: Tab | null }) {
+  const { t } = useI18n();
+  const narrow = useWindowDimensions().width < 360;
+  return (
+    <View style={[st.seg, { borderRadius: 10, marginBottom: 14 }]} accessibilityRole="tablist">
+      {TABS.map((k) => (
+        <Pressable key={k} onPress={() => onChange(k)} hitSlop={{ top: 8, bottom: 8 }} accessibilityRole="tab" aria-selected={k === tab} style={[st.tabItem, narrow && { paddingHorizontal: 2 }, k === tab && st.segOn]}>
+          <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75} style={[st.segText, st.tabText, narrow && { fontSize: 11 }, k === tab && st.segTextOn]}>{t(TAB_LABEL[k])}</Text>
+          {k === dot && <View style={st.tabDot} />}
         </Pressable>
       ))}
     </View>
@@ -167,24 +198,37 @@ function MainScroll({ children }: { children: React.ReactNode }) {
   );
 }
 
+// med vrtenjem 3D prikaza sprotni izračun in graf senzorja počakata (vzorci se zbirajo naprej)
+let rotating3d = false;
 // zadnji pogled ostane tudi, če kartica vmes izgine (npr. ob neuspelem izračunu)
 let lastView: View3 = VIEWS.iso;
+let lastHeat = false;
+const viewName = (v: View3) => (Object.keys(VIEWS) as ViewName[]).find((k) => VIEWS[k].yaw === v.yaw && VIEWS[k].pitch === v.pitch) ?? null;
 
 /**
  * Vrtljiv 3D prikaz polja: poteg prsta ali gumbi za stalne poglede. memo: v živo se zaslon osvežuje
- * večkrat na sekundo, ta kartica pa le ob novem izračunu (ob menjavi teme jo zamenja `key`).
+ * večkrat na sekundo, ta kartica pa le ob novem izračunu. Med vrtenjem se ne izriše znova nič od
+ * Reacta: prst spreminja le pogled, ki ga nariše grafični procesor.
  */
-const SpaceCard = React.memo(function SpaceCard({ space, width }: { space: SpaceField; width: number }) {
+const SpaceCard = React.memo(function SpaceCard({ space, bg, width, theme }: { space: SpaceField; bg: SpaceBg | null; width: number; theme: Theme }) {
   const { t, fmt } = useI18n();
   const lockScroll = useContext(ScrollLock);
-  const [view, setView] = useState<View3>(lastView);
+  const view = useRef<View3>(lastView);
+  const redraw = useRef<() => void>(() => {});
+  const [preset, setPreset] = useState<ViewName | null>(() => viewName(lastView));
+  const [heatOn, setHeatOn] = useState(lastHeat);
+  const [noGL, setNoGL] = useState(false);
+  const onNoGL = useCallback(() => setNoGL(true), []);
+  const heat = heatOn && !noGL;
   const last = useRef<{ id: string; x: number; y: number } | null>(null);
-  useEffect(() => () => lockScroll(false), [lockScroll]);
-  const show = (v: View3) => { lastView = v; setView(v); };
-  const end = () => { last.current = null; lockScroll(false); };
-  const preset = (Object.keys(VIEWS) as ViewName[]).find((k) => VIEWS[k].yaw === view.yaw && VIEWS[k].pitch === view.pitch);
+  useEffect(() => () => { rotating3d = false; lockScroll(false); }, [lockScroll]);
+  const show = (v: View3) => { lastView = v; view.current = v; setPreset(viewName(v)); redraw.current(); };
+  const end = () => { last.current = null; rotating3d = false; lockScroll(false); };
+  const ramp = theme === 'dark' ? HEAT_DARK : HEAT_LIGHT;
   const names: Record<ViewName, string> = { iso: t('viewIso'), front: t('viewFront'), side: t('viewSide'), top: t('viewTop') };
-  const max = spaceScale(space);
+  const [max, setMax] = useState(() => spaceScale(space, bg));
+  const nextMax = spaceScale(space, bg, max);
+  if (nextMax !== max) setMax(nextMax);
   return (
     <Card title={t('spaceCard')} right={<Text style={st.dim}>{t('spaceScale', { v: fmt(max, max < 10 && max % 1 ? 1 : 0) })}</Text>}>
       <View
@@ -192,6 +236,7 @@ const SpaceCard = React.memo(function SpaceCard({ space, width }: { space: Space
         onMoveShouldSetResponder={() => true}
         onResponderTerminationRequest={() => false}
         onResponderGrant={(e) => {
+          rotating3d = true;
           lockScroll(true);
           last.current = { id: String(e.nativeEvent.identifier), x: e.nativeEvent.pageX, y: e.nativeEvent.pageY };
         }}
@@ -199,22 +244,206 @@ const SpaceCard = React.memo(function SpaceCard({ space, width }: { space: Space
           const { identifier, pageX: x, pageY: y } = e.nativeEvent;
           const id = String(identifier);
           // drug prst: nadaljuj od njegove lege, brez skoka
-          if (last.current?.id === id) show(dragView(view, x - last.current.x, y - last.current.y));
+          if (last.current?.id === id) show(dragView(view.current, x - last.current.x, y - last.current.y));
           last.current = { id, x, y };
         }}
         onResponderRelease={end}
         onResponderTerminate={end}
       >
         <View style={{ pointerEvents: 'none' }}>
-          <Field3DPlot space={space} view={view} width={width} height={Math.min(320, Math.round(width * 0.86))} />
+          <Field3D space={space} max={max} bg={bg} heat={heat} dark={theme === 'dark'} viewRef={view} redrawRef={redraw} width={width} height={Math.min(320, Math.round(width * 0.86))} onNoGL={onNoGL} />
         </View>
       </View>
+      {heat && (
+        <View style={[st.row, { gap: 8, marginBottom: 8 }]}>
+          <Text style={st.dim}>{t('heatLow')}</Text>
+          <View style={{ flex: 1, height: 8, borderRadius: 4, overflow: 'hidden', flexDirection: 'row' }}>
+            {Array.from({ length: 32 }, (_, i) => <View key={i} style={{ flex: 1, backgroundColor: `rgb(${heatColor(ramp, i / 31).map(Math.round).join(',')})` }} />)}
+          </View>
+          <Text style={st.dim}>{t('heatHigh')}</Text>
+        </View>
+      )}
+      {!noGL && (
+        <View style={{ marginBottom: 6 }}>
+          <Seg options={['curve', 'heat'] as ('curve' | 'heat')[]} value={heat ? 'heat' : 'curve'} onChange={(k) => { lastHeat = k === 'heat'; setHeatOn(lastHeat); }} labels={(k) => t(k === 'heat' ? 'spaceHeat' : 'spaceCurve')} />
+        </View>
+      )}
       <Seg options={Object.keys(VIEWS) as ViewName[]} value={preset ?? ('' as ViewName)} onChange={(k) => show(VIEWS[k])} labels={(k) => names[k]} />
       <View style={[st.metrics, { marginTop: 8 }]}>
         <Metric label={t('spacePeak')} value={fmt(space.peak, 1)} unit="µT" />
         <Metric label={t('spaceRatio')} value={fmt(space.ratio * 100, 0)} unit="%" />
       </View>
-      <Text style={[st.dim, { marginTop: 4 }]}>{t('spaceHint')}</Text>
+      {bg && <Text style={[st.dim, { marginTop: 4, color: C.text }]}>{t('bgCurve', { v: fmt(bg.peak, bg.peak < 10 ? 2 : 1) })}</Text>}
+      <Text style={[st.dim, { marginTop: 4 }]}>{t(heat ? 'heatHint' : 'spaceHint')}</Text>
+    </Card>
+  );
+});
+
+/** kako pogosto hitra ocena preveri polje, ms */
+const QUICK_EVERY = 120;
+
+/**
+ * 3D prikaz za izbrano meritev. Med sprotnim merjenjem (active) polje spremlja še hitra ocena iz zadnjih
+ * ~0,4 s: krivulja se pojavi skoraj takoj in sledi premiku telefona, celotni izračun jo nadomesti, ko
+ * njegovo okno ne vsebuje več stare lege. Stanje je tukaj, da se ob oceni izriše znova samo ta kartica.
+ */
+const LiveSpace = React.memo(function LiveSpace({ active, source, nominal, known, full, fullFrom, bg, width, theme }: {
+  active: boolean; source: { current: Sample[] }; nominal: number | number[] | null; known: number | null;
+  full: SpaceField | null; fullFrom: number; bg: SpaceBg | null; width: number; theme: Theme;
+}) {
+  const { t } = useI18n();
+  const [tracker] = useState(() => new QuickTracker());
+  const [quick, setQuick] = useState<SpaceField | null>(null);
+  const on = active && nominal !== null;
+  useEffect(() => {
+    if (!on || nominal === null) return;
+    let id: ReturnType<typeof setTimeout>;
+    const run = () => {
+      const t0 = Date.now();
+      if (!rotating3d) {
+        const q = tracker.step(source.current, nominal, known, full, fullFrom);
+        setQuick(q && quickSpace(q));
+      }
+      // na počasnem telefonu redkeje, da ostane čas za dotike
+      id = setTimeout(run, Math.max(QUICK_EVERY, (Date.now() - t0) * 4));
+    };
+    id = setTimeout(run, QUICK_EVERY);
+    return () => clearTimeout(id);
+  }, [on, tracker, source, nominal, known, full, fullFrom]);
+  const space = (on && quick) || full;
+  if (space) return <SpaceCard space={space} bg={bg} width={width} theme={theme} />;
+  return <Card title={t('spaceCard')}><Text style={st.dim}>{t(active ? 'spaceNone' : 'tabNone')}</Text></Card>;
+});
+
+/** history shown on the railway graph (minutes) */
+const RAIL_WINDOWS = [2, 5, 15];
+/** a phone tilted by more than this (degrees) mixes the two field directions noticeably */
+const RAIL_TILT = 5;
+interface RailView { points: RailPoint[]; passes: RailPass[]; invalid: [number, number][]; zero: Vec | null; now: Vec | null; passing: boolean; moved: boolean; tilt: number | null }
+
+/** recorder of the railway current; it stays here after Stop, so the graph can still be read */
+interface Rail { rec: RailRecorder; on: boolean }
+const railView = (rec: RailRecorder, tilt: number | null): RailView => ({
+  points: rec.points.slice(), passes: rec.passes.map((p) => ({ ...p })), invalid: rec.invalid.map(([a, b]) => [a, b]),
+  zero: rec.zero, now: rec.now(), passing: rec.passing, moved: rec.moved, tilt,
+});
+let lastRailWin = 5;
+
+/** big − / + buttons around a value */
+function Stepper({ label, value, onMinus, onPlus }: { label: string; value: string; onMinus?: () => void; onPlus?: () => void }) {
+  const btn = (sign: string, f?: () => void) => (
+    <Pressable onPress={f} disabled={!f} hitSlop={6} style={[st.zoomBtn, { width: 52, height: 42 }, !f && { opacity: 0.4 }]}><Text style={st.zoomBtnText}>{sign}</Text></Pressable>
+  );
+  return (
+    <View style={[st.row, { gap: 8, marginTop: 10 }]}>
+      <Text style={[st.text, { flex: 1 }]}>{label}</Text>
+      {btn('−', onMinus)}
+      <Text style={[st.zoomText, { minWidth: 56, fontWeight: '600' }]}>{value}</Text>
+      {btn('+', onPlus)}
+    </View>
+  );
+}
+
+/**
+ * Direct current beside a railway line. The recorder gets every sample from the sensor listener in the
+ * main screen; the card reads it twice a second and keeps that state here, so only the card redraws.
+ */
+const RailCard = React.memo(function RailCard({ rail, onStart, onStop, getTilt, width }: {
+  rail: Rail | null; onStart: () => void; onStop: () => void; getTilt: () => number | null; width: number; theme: Theme;
+}) {
+  const { t, fmt, lang } = useI18n();
+  const rec = rail?.on ? rail.rec : null;
+  const [view, setView] = useState<RailView | null>(() => rail && railView(rail.rec, getTilt()));
+  const [win, setWin] = useState(lastRailWin);
+  const [geom, setGeom] = useState({ distance: 10, height: 0 });
+  useEffect(() => {
+    AsyncStorage.getItem(RAIL_KEY).then((v) => {
+      const g = v ? JSON.parse(v) : null;
+      if (g && g.distance >= 3 && g.distance <= 60 && Math.abs(g.height) <= 5) setGeom({ distance: g.distance, height: g.height });
+    }).catch(() => {});
+  }, []);
+  const change = (g: { distance: number; height: number }) => { setGeom(g); AsyncStorage.setItem(RAIL_KEY, JSON.stringify(g)).catch(() => {}); };
+  useEffect(() => {
+    if (!rec) return;
+    const id = setInterval(() => setView(railView(rec, getTilt())), 500);
+    return () => clearInterval(id);
+  }, [rec, getTilt]);
+  const start = () => { setView(null); onStart(); };
+  const zero = view?.zero ?? null;
+  const plot = useMemo(() => {
+    const out: RailPlotPoint[] = [];
+    let prev: RailPoint | null = null;
+    for (const p of view?.points ?? []) {
+      if (!p.zero || view!.invalid.some(([a, b]) => p.t >= a && p.t <= b)) { prev = null; continue; }
+      out.push({ t: p.t, gap: p.gap || prev?.zero !== p.zero, ...railCurrents(p, p.zero, geom) });
+      prev = p;
+    }
+    return out;
+  }, [view, geom]);
+  const res = railResolution(geom);
+  const step = res <= 50 ? 10 : res <= 200 ? 50 : 100;
+  const amps = (v: number, arrow = true) => {
+    const a = Math.round(Math.abs(v) / step) * step;
+    return a === 0 || !arrow ? String(a) : v > 0 ? `← ${a}` : `${a} →`;
+  };
+  const now = zero && view?.now ? railCurrents(view.now, zero, geom) : null;
+  const note = !rec ? null : !zero ? t('railWait') : view?.moved ? t('railMoved') : view?.passing ? t('railPassing')
+    : view?.tilt != null && view.tilt > RAIL_TILT ? t('railTilt', { a: fmt(view.tilt, 0) }) : null;
+  const metric = (label: string, color: string, v: number | undefined) => (
+    <View style={st.metric}>
+      <Text style={st.metricLabel}><Text style={{ color }}>● </Text>{label}</Text>
+      <Text style={[st.metricValue, { fontSize: 24 }, (view?.passing || view?.moved) && { opacity: 0.4 }]}>{v === undefined ? '–' : amps(v)}<Text style={st.metricUnit}> A</Text></Text>
+    </View>
+  );
+  const { distance: d, height: h } = geom;
+  return (
+    <Card title={t('railCard')}>
+      {!view && !rec ? (
+        <>
+          <Text style={[st.text, { marginBottom: 10 }]}>{t('railIntro')}</Text>
+          <RailPlacement width={width} phone={t('railPhone')} track={t('railTrack')} distance={t('railDistShort')} />
+        </>
+      ) : (
+        <>
+          <View style={[st.metrics, { marginBottom: 6 }]}>
+            {metric(t('railWire'), C.accentText, now?.wire)}
+            {metric(t('railRails'), C.z, now?.rail)}
+          </View>
+          {note && <Text style={[st.warn, { marginTop: 0, marginBottom: 8 }]}>{note}</Text>}
+          <RailPlot data={plot} end={view?.points[view.points.length - 1]?.t ?? 0} bands={[...(view?.passes ?? []).map((p): [number, number] => [p.t0, p.t1]), ...(view?.invalid ?? [])]} seconds={win * 60} minHalf={2 * res} width={width} height={190} decimalComma={lang === 'sl'} />
+          <Text style={[st.dim, { marginTop: 4, marginBottom: 8 }]}>{t('railDir')}</Text>
+          <Seg options={RAIL_WINDOWS} value={win} onChange={(v) => { lastRailWin = v; setWin(v); }} labels={(v) => `${v} min`} />
+          {!!view?.passes.length && (
+            <>
+              <Text style={st.label}>{t('railPasses')}</Text>
+              <View style={[st.tableHead, { marginTop: 0 }]}>
+                {(['railTime', 'railBefore', 'railAfter', 'railTrain'] as const).map((k) => <Text key={k} style={st.th}>{t(k)}</Text>)}
+              </View>
+              {view.passes.slice(-5).reverse().map((p) => {
+                const a = railCurrents(p.before, p.zero, geom).wire, b = railCurrents(p.after, p.zero, geom).wire;
+                const w = new Date(p.wall);
+                return (
+                  <View key={p.t0} style={st.tr}>
+                    <Text style={st.td}>{`${pad2(w.getHours())}:${pad2(w.getMinutes())}:${pad2(w.getSeconds())}`}</Text>
+                    <Text style={st.td}>{amps(a)}</Text>
+                    <Text style={st.td}>{amps(b)}</Text>
+                    <Text style={[st.td, { fontWeight: '700' }]}>{amps(b - a, false)}</Text>
+                  </View>
+                );
+              })}
+            </>
+          )}
+        </>
+      )}
+      <Stepper label={t('railDist')} value={`${d} m`} onMinus={d > 3 ? () => change({ distance: d - 1, height: h }) : undefined} onPlus={d < 60 ? () => change({ distance: d + 1, height: h }) : undefined} />
+      <Stepper label={t('railHeight')} value={`${fmt(h, 1)} m`} onMinus={h > -5 ? () => change({ distance: d, height: h - 0.5 }) : undefined} onPlus={h < 5 ? () => change({ distance: d, height: h + 0.5 }) : undefined} />
+      <Text style={[st.dim, { marginTop: 8, marginBottom: 10 }]}>{t('railMin', { a: res })}{view ? ` ${t('railNote')}` : ''}</Text>
+      {rec ? (
+        <View style={{ flexDirection: 'row', gap: 10 }}>
+          <View style={{ flex: 1 }}><Btn title={t('railZero')} onPress={() => rec.setZero()} disabled={!zero} /></View>
+          <View style={{ flex: 1 }}><Btn title={t('stop')} kind="danger" onPress={onStop} /></View>
+        </View>
+      ) : <Btn title={t(view ? 'railAgain' : 'railStart')} onPress={start} />}
     </Card>
   );
 });
@@ -223,7 +452,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   useKeepAwake();
   const { t, fmt } = useI18n();
   const { width } = useWindowDimensions();
-  const chartW = Math.min(width, 700) - 32 - 28;
+  const chartW = Math.min(width, 700) - 2 * PAGE_PAD - 28;
   const GAP = 8;
   const colW = Math.floor((chartW - 2 * GAP) / 3);
 
@@ -240,8 +469,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   const [sensorMode, setSensorMode] = useState<{ attenuated: boolean; hurts: boolean; fs: number } | null>(null);
   const attRef = useRef<boolean | null>(null);
   const [live, setLive] = useState<Sample[]>([]);
-  // zaporedna številka prvega vzorca v `live` (da je izbira »vsak drugi« stabilna, ko okno drsi)
-  const [liveBase, setLiveBase] = useState(0);
   const [phase, setPhase] = useState<PhaseLabel>('L1');
   const [duration, setDuration] = useState(5);
   // sprotni izračun nad zadnjimi `duration` sekundami
@@ -250,6 +477,8 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   const [liveMeas, setLiveMeas] = useState<Measurement | null>(null);
   const [liveAxis, setLiveAxis] = useState<AxisChoice>('auto');
   const [liveFill, setLiveFill] = useState(0);
+  // frekvenca zadnjega dobrega sprotnega izračuna pri tej izbiri frekvence (za hitro oceno polja)
+  const [liveF, setLiveF] = useState<{ arg: Nom; f: number; nominal: number } | null>(null);
   const [freqMode, setFreqMode] = useState<FreqMode>('auto');
   const [customFreq, setCustomFreq] = useState('');
   const customHz = parseFloat(customFreq.replace(',', '.'));
@@ -265,9 +494,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   const [sensorWin, setSensorWinState] = useState(3);
   const sensorWinRef = useRef(3);
   const setSensorWin = (v: number) => { sensorWinRef.current = v; setSensorWinState(v); AsyncStorage.setItem(SENSOR_WIN_KEY, String(v)).catch(() => {}); };
-  // risanje le vsakega drugega vzorca: pri ~100 Hz in 50 Hz toku se pokaže upočasnjena oblika
-  const [sensorEvery, setSensorEveryState] = useState(1);
-  const setSensorEvery = (v: number) => { setSensorEveryState(v); AsyncStorage.setItem(SENSOR_EVERY_KEY, String(v)).catch(() => {}); };
   const [streamOn, setStreamOnState] = useState(false);
   // kompenzacija vrtenja telefona (napredno)
   const [rotComp, setRotCompState] = useState(false);
@@ -305,7 +531,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       if (v !== '1') return;
       setAdvState(true);
       AsyncStorage.getItem(STREAM_KEY).then((x) => { setStreamOnState(x === '1'); }).catch(() => {});
-      AsyncStorage.getItem(SENSOR_EVERY_KEY).then((e) => { if (e === '2') setSensorEveryState(2); }).catch(() => {});
       AsyncStorage.getItem(SENSOR_WIN_KEY).then((w) => { const n = Number(w); if (SENSOR_WINDOWS.includes(n)) { sensorWinRef.current = n; setSensorWinState(n); } }).catch(() => {});
     }).catch(() => {});
   }, []);
@@ -323,11 +548,11 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       if (freqMode === 'vfd' || freqMode === 'p') items.push(t('rsFreq'));
       if (['1', '2', '3', '4'].includes(phase)) items.push(t('rsPlace'));
       if (randomSampling) items.push(t('rsSampling'));
-      if (zoomIdx !== 0 || liveOffset != null) items.push(t('rsZoom'));
+      if (zoomIdx !== ZOOM_1 || liveOffset != null) items.push(t('rsZoom'));
       if (avgOn || refTrace || refAvg) items.push(t('rsTraces'));
       if (rotComp) items.push(t('rsRotComp'));
       if (streamOn) items.push(t('rsStream'));
-      if (sensorWin !== 3 || sensorEvery !== 1) items.push(t('rsSensorView'));
+      if (sensorWin !== 3) items.push(t('rsSensorView'));
       if (items.length) {
         setResetNote(t('rsNote', { list: items.join('; ') }));
         noteTimer.current = setTimeout(() => setResetNote(null), 8000);
@@ -336,23 +561,55 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       if (freqMode === 'vfd' || freqMode === 'p') setFreqMode('auto');
       if (['1', '2', '3', '4'].includes(phase)) setPhase('L1');
       setRandomSampling(false);
-      setZoomIdx(0); setLiveOffset(null);
+      setZoomIdx(ZOOM_1); setLiveOffset(null);
       setAvgOn(false); setAvg(null); setRefTrace(null); setRefAvg(null); setLockedY(null);
       if (rotComp) setRotComp(false);
       if (streamOn) setStreamOn(false);
       if (sensorWin !== 3) setSensorWin(3);
-      if (sensorEvery !== 1) setSensorEvery(1);
     }
   };
+  const [tab, setTabState] = useState<Tab>('measure');
+  const tabRef = useRef<Tab>('measure');
+  const setTab = (k: Tab) => { tabRef.current = k; setTabState(k); AsyncStorage.setItem(TAB_KEY, k).catch(() => {}); };
+  useEffect(() => {
+    AsyncStorage.getItem(TAB_KEY).then((v) => {
+      const k = TABS.find((q) => q === v);
+      if (k) { tabRef.current = k; setTabState(k); }
+    }).catch(() => {});
+  }, []);
+  // direct current beside a railway line: the recorder gets every sample while it is on, on any tab
+  const [rail, setRail] = useState<Rail | null>(null);
+  const railRef = useRef<RailRecorder | null>(null);
+  const startRail = useCallback(() => { const rec = new RailRecorder(); railRef.current = rec; setRail({ rec, on: true }); }, []);
+  const stopRail = useCallback(() => { railRef.current = null; setRail((r) => r && { ...r, on: false }); }, []);
+  /** tilt of the phone from level (degrees), smoothed */
+  const tiltRef = useRef<number | null>(null);
+  const getTilt = useCallback(() => tiltRef.current, []);
   const [infoOpen, setInfoOpen] = useState(false);
   const [expOpen, setExpOpen] = useState(false);
   const [aliasOpen, setAliasOpen] = useState(false);
   // ozadje: meritev brez merjenega vodnika (lastni šum telefona + polje okolice)
-  const [bg, setBg] = useState<{ samples: Sample[]; level: number } | null>(null);
+  const [bg, setBg] = useState<{ samples: Sample[]; level: number; cov: Cov; ts: number } | null>(null);
+  const bgRecRef = useRef<{ samples: Sample[]; start: number | null; duration: number; done: boolean } | null>(null);
+  const [bgProgress, setBgProgress] = useState<number | null>(null);
+  const bgSeconds = Math.min(duration, BG_MAX_SECONDS);
+  const startBg = () => { bgRecRef.current = { samples: [], start: null, duration: bgSeconds, done: false }; setBgProgress(0); };
+  const cancelBg = () => { bgRecRef.current = null; setBgProgress(null); };
+  const finishBg = useCallback(() => {
+    const r = bgRecRef.current;
+    bgRecRef.current = null;
+    setBgProgress(null);
+    if (!r || r.samples.length < 100) return;
+    setBg({ samples: r.samples, level: backgroundLevel(r.samples), cov: backgroundCov(r.samples), ts: Date.now() });
+    // sprotno okno začne na novo, da se ozadje ne pomeša v meritev
+    anaRef.current = [];
+    setLiveFill(0);
+    setAvg(null);
+  }, []);
   const [barCount, setBarCount] = useState(20);
   // prikaz senzorja v živo
   const [showAxes, setShowAxes] = useState<Record<LiveAxis, boolean>>({ a: true, x: false, y: false, z: false });
-  const [zoomIdx, setZoomIdx] = useState(0);
+  const [zoomIdx, setZoomIdx] = useState(ZOOM_1);
   const [liveOffset, setLiveOffset] = useState<number | null>(null);
   const onlyAxis = LIVE_AXES.filter((a) => showAxes[a]);
   const singleAxis = onlyAxis.length === 1 ? onlyAxis[0] : null;
@@ -376,7 +633,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   };
 
   const liveRef = useRef<Sample[]>([]);
-  const liveTotalRef = useRef(0);
   const anaRef = useRef<Sample[]>([]);
   const motionRef = useRef<MotionSample[]>([]);
   const liveModeRef = useRef(false);
@@ -472,6 +728,12 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           const ios = Platform.OS === 'ios';
           const k = Math.PI / 180;
           msub = DeviceMotion.addListener((d) => {
+            const g = d.accelerationIncludingGravity;
+            const gn = g ? Math.hypot(g.x, g.y, g.z) : 0;
+            if (gn > 5) {
+              const a = (Math.acos(Math.min(1, Math.abs(g.z) / gn)) * 180) / Math.PI;
+              tiltRef.current = tiltRef.current === null ? a : tiltRef.current + 0.05 * (a - tiltRef.current);
+            }
             const r = d.rotationRate;
             if (!r) return;
             const acc = d.acceleration;
@@ -505,8 +767,8 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           const s: Sample = { t: m.timestamp, x: m.x, y: m.y, z: m.z };
           const buf = liveRef.current;
           buf.push(s);
-          liveTotalRef.current++;
           if (buf.length > 7000) buf.splice(0, buf.length - 6000);
+          railRef.current?.push(s);
           if (liveModeRef.current) {
             const a = anaRef.current;
             a.push(s);
@@ -521,6 +783,15 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
               setTimeout(finishRecording, 0);
             }
           }
+          const b = bgRecRef.current;
+          if (b && !b.done) {
+            if (b.start === null) b.start = s.t;
+            b.samples.push(s);
+            if (s.t - b.start >= b.duration) {
+              b.done = true;
+              setTimeout(finishBg, 0);
+            }
+          }
         });
       })
       .catch(() => setAvailable(false));
@@ -531,16 +802,17 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       // daljše okno: več točk, zato redkeje osvežimo
       const every = win <= 3 ? 0 : win <= 10 ? 230 : 470;
       const now = Date.now();
-      if (buf.length && now - lastLive >= every) {
+      if (buf.length && now - lastLive >= every && !rotating3d && tabRef.current === 'measure') {
         lastLive = now;
         const tEnd = buf[buf.length - 1].t;
         let i = buf.length - 1;
         while (i > 0 && tEnd - buf[i - 1].t <= win) i--;
         setLive(buf.slice(i));
-        setLiveBase(liveTotalRef.current - buf.length + i);
       }
       const r = recRef.current;
       if (r && r.start !== null && r.samples.length) setRecProgress((r.samples[r.samples.length - 1].t - r.start) / r.duration);
+      const b = bgRecRef.current;
+      if (b && b.start !== null && b.samples.length) setBgProgress((b.samples[b.samples.length - 1].t - b.start) / b.duration);
     }, 120);
     return () => {
       cancelled = true;
@@ -548,7 +820,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       msub?.remove();
       clearInterval(timer);
     };
-  }, [finishRecording]);
+  }, [finishRecording, finishBg]);
 
   // sprotni izračun: ponavlja se, dokler je vklopljen; interval se prilagodi trajanju izračuna
   useEffect(() => {
@@ -557,6 +829,8 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
     let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
       if (stopped) return;
+      // izračun za nekaj časa zasede JavaScript, zato med vrtenjem 3D prikaza počaka
+      if (rotating3d) { timer = setTimeout(tick, 150); return; }
       const t0 = Date.now();
       const a = anaRef.current;
       if (a.length > 1) {
@@ -566,22 +840,24 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
         const samples = a.slice(i);
         const span = tEnd - samples[0].t;
         setLiveFill(Math.min(1, span / duration));
-        if (span >= 3 && samples.length >= 200) {
-          const motion = motionFor(motionRef.current, samples);
-          const result = analyzeWithMotion(samples, motion, liveAxis, nomArg, rotCompRef.current);
-          setLiveMeas({ id: LIVE_ID, label: '', samples, axis: liveAxis, nominal: nomArg, result, demo: false, ...(motion ? { motion } : {}) });
-          // način senzorja po zadnjih ~3 s (s histerezo)
-          const sm = result.ok ? result.quality.smoothing : undefined;
-          if (result.ok && sm) {
-            const prev = attRef.current;
-            const att = prev === null ? sm.recent > SMOOTH_MID : prev ? sm.recent > SMOOTH_OFF : sm.recent > SMOOTH_ON;
-            attRef.current = att;
-            setSensorMode({ attenuated: att, hurts: sm.hurts, fs: result.sampleRate });
-          }
-          if (result.ok) {
-            const now = Date.now() / 1000;
-            setTrend((prev) => [...prev.filter((q) => now - q.t <= 600), { t: now, thd: result.thdF, rms: result.rms }]);
-          }
+        // prvi izračun takoj, ko je vzorcev dovolj, in ne šele ob naslednjem rednem koraku
+        if (span < 3 || samples.length < 200) { timer = setTimeout(tick, 200); return; }
+        const motion = motionFor(motionRef.current, samples);
+        const result = analyzeWithMotion(samples, motion, liveAxis, nomArg, rotCompRef.current);
+        setLiveMeas({ id: LIVE_ID, label: '', samples, axis: liveAxis, nominal: nomArg, result, demo: false, ...(motion ? { motion } : {}) });
+        // način senzorja po zadnjih ~3 s (s histerezo)
+        const sm = result.ok ? result.quality.smoothing : undefined;
+        if (result.ok && sm) {
+          const prev = attRef.current;
+          const att = prev === null ? sm.recent > SMOOTH_MID : prev ? sm.recent > SMOOTH_OFF : sm.recent > SMOOTH_ON;
+          attRef.current = att;
+          setSensorMode({ attenuated: att, hurts: sm.hurts, fs: result.sampleRate });
+        }
+        if (result.ok) {
+          const { frequency: f, nominal: nom, quality } = result;
+          if (quality.snrDb > 6) setLiveF((p) => (p && p.arg === nomArg && Math.abs(p.f - f) < 0.002 ? p : { arg: nomArg, f, nominal: nom }));
+          const now = Date.now() / 1000;
+          setTrend((prev) => [...prev.filter((q) => now - q.t <= 600), { t: now, thd: result.thdF, rms: result.rms }]);
         }
       }
       timer = setTimeout(tick, Math.max(1500, (Date.now() - t0) * 2));
@@ -639,17 +915,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
     prevDirRef.current = d;
     return live.map((q) => d[0] * q.x + d[1] * q.y + d[2] * q.z);
   }, [live]);
-  // kaj se nariše na kartici Senzor (vsi ali vsak drugi vzorec)
-  const plotLive = useMemo(() => {
-    if (sensorEvery < 2) return { s: live, a: liveAuto };
-    const s: Sample[] = [], a: number[] = [];
-    for (let i = 0; i < live.length; i++) {
-      if ((liveBase + i) % 2) continue;
-      s.push(live[i]);
-      if (liveAuto.length === live.length) a.push(liveAuto[i]);
-    }
-    return { s, a };
-  }, [live, liveAuto, liveBase, sensorEvery]);
   function liveValue(a: LiveAxis, i: number) { return a === 'a' ? liveAuto[i] ?? NaN : live[i][a]; }
 
   // prevladujoča os samodejne smeri (za izpis)
@@ -697,7 +962,8 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
 
   const saved = measurements.find((m) => m.id === selectedId);
   const showingLive = !!liveMeas && (viewLive || !saved);
-  const selected = showingLive ? liveMeas : saved;
+  // live measurement just (re)started: wait for it instead of showing the saved one selected earlier
+  const selected = showingLive ? liveMeas : liveMode && viewLive && !liveMeas ? undefined : saved;
   const labelOf = (m: Measurement) => (m.id === LIVE_ID ? t('live') : measLabel(m));
 
   const setAxis = (axis: AxisChoice) => {
@@ -854,19 +1120,85 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   const ok = measurements.filter((m) => m.result.ok);
   const spec = useMemo(() => {
     const r = selected?.result;
-    if (!adv || !selected || !r || !r.ok) return null;
+    if (tab !== 'spec' || !selected || !r || !r.ok) return null;
     return computeSpectrum(selected.samples, r.direction, r.frequency, r.maxHarmonic);
-  }, [selected, adv]);
+  }, [selected, tab]);
   // spekter ozadja v isti smeri, prenesen na mrežo spektra meritve
   const bgAmp = useMemo(() => {
     const r = selected?.result;
-    if (!spec || !bg || !r || !r.ok) return undefined;
+    if (!spec || !adv || !bg || !r || !r.ok) return undefined;
     const b = computeSpectrum(bg.samples, r.direction, r.frequency, 0);
     return b ? resampleSpectrum(b.freq, b.amp, spec.freq) : undefined;
-  }, [spec, bg, selected]);
+  }, [spec, adv, bg, selected]);
   const res = selected?.result;
+  // --- ozadje kot črta na grafih (samo v naprednem načinu, kjer se tudi posname)
+  const bgOn = adv ? bg : null;
+  // periodični del ozadja pri isti frekvenci kot meritev
+  // (pred prvim izračunom, npr. po »Počisti«, velja frekvenca prejšnjega)
+  const bgNominal = !res?.ok || !selected ? (liveF?.arg === nomArg && (typeof nomArg === 'number' || Array.isArray(nomArg)) ? liveF.nominal : null)
+    : typeof selected.nominal === 'object' && !Array.isArray(selected.nominal) ? Math.round(res.frequency * 4) / 4 : res.nominal;
+  const bgField = useMemo(() => {
+    if (!bgOn || bgNominal == null) return null;
+    const r = analyze(bgOn.samples, 'auto', bgNominal);
+    return r.ok ? backgroundField(r) : null;
+  }, [bgOn, bgNominal]);
+  const bgLines = useMemo(() => {
+    if (!bgField || !res?.ok) return null;
+    const b = backgroundIn(bgField, res.direction);
+    const a1 = res.harmonics[0].amp;
+    return { ...b, pct: new Map([...b.amp].map(([n, a]) => [n, (100 * a) / a1])) };
+  }, [bgField, res]);
+  // senzor: nihanje ozadja na posamezni osi (vrh sinusa z enako RMS)
+  const bgBand = bgOn ? {
+    a: Math.SQRT2 * covRms(bgOn.cov, pd ?? [1, 0, 0]),
+    x: Math.sqrt(2 * bgOn.cov[0]), y: Math.sqrt(2 * bgOn.cov[1]), z: Math.sqrt(2 * bgOn.cov[2]),
+  } : null;
   const span = Math.max(0.25, nominal * 0.005);
 
+  // strip with the live values and chips of the saved measurements: shown on several tabs
+  const liveBar = liveMeas && (
+    // trak čez celo širino; stolpci stalne širine, da besedilo ne skače
+    <Pressable onPress={() => setViewLive(true)} style={[st.liveBar, showingLive && st.liveBarOn]}>
+      {(() => {
+        const r = liveMeas.result;
+        const col = showingLive ? C.onAccent : C.text;
+        const cells = [
+          r.ok ? `${fmt(r.frequency, 2)} Hz` : '–',
+          r.ok ? `THD ${fmt(r.thdF, 1)} %` : 'THD –',
+          r.ok ? `CF ${fmt(r.crest, 2)}` : 'CF –',
+        ];
+        return (
+          <>
+            <Text numberOfLines={1} style={[st.liveBarText, st.liveBarHead, { color: col }]}>{liveMode ? '● ' : '❚❚ '}{t('live')}</Text>
+            {cells.map((c, i) => (
+              <Text key={i} numberOfLines={1} style={[st.liveBarText, st.liveBarCell, i === 1 && { flex: 1.25 }, { color: col }]}>{c}</Text>
+            ))}
+          </>
+        );
+      })()}
+    </Pressable>
+  );
+  const chips = (
+    <View style={[st.chips, { marginBottom: 0 }]}>
+      {liveMeas && (
+        <Pressable onPress={() => setViewLive(true)} style={[st.chip, showingLive && st.chipOn]}>
+          <Text style={[st.chipText, showingLive && { color: C.onAccent, fontWeight: '600' }]}>{t('live')}</Text>
+        </Pressable>
+      )}
+      {measurements.map((m) => {
+        const on = !showingLive && selected?.id === m.id;
+        return (
+          <Pressable
+            key={m.id}
+            onPress={() => { setSelectedId(on ? null : m.id); setViewLive(false); }}
+            style={[st.chip, on && st.chipOn]}
+          >
+            <Text style={[st.chipText, on && { color: C.onAccent, fontWeight: '600' }]}>{labelOf(m)}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
   return (
     <SafeAreaView style={st.safe} edges={['top', 'left', 'right']}>
       <StatusBar style={theme === 'dark' ? 'light' : 'dark'} />
@@ -875,15 +1207,16 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           <Image source={LOGO[theme]} style={st.logo} resizeMode="contain" accessibilityLabel="Intogrid" />
           <View style={st.headBtns}>
           <Pressable onPress={() => setInfoOpen(true)} style={st.themeBtn} accessibilityLabel="Info">
-            <Text style={{ fontSize: 15, fontWeight: '700', fontStyle: 'italic', color: C.text }}>i</Text>
+            <Text style={[st.headIcon, { fontWeight: '700', fontStyle: 'italic' }]}>i</Text>
           </Pressable>
           <Pressable onPress={() => setTheme(theme === 'dark' ? 'light' : 'dark')} style={st.themeBtn} accessibilityLabel="Tema">
-            <Text style={{ fontSize: 15, color: C.text }}>{theme === 'dark' ? '☀' : '☾'}</Text>
+            {/* U+FE0E: iPhone draws a plain character in the text colour, not a colour emoji */}
+            <Text style={st.headIcon}>{(theme === 'dark' ? '☀' : '☾') + '\uFE0E'}</Text>
           </Pressable>
           <View style={st.langSeg}>
             {(['sl', 'en'] as Lang[]).map((l) => (
               <Pressable key={l} onPress={() => setLang(l)} style={[st.langItem, lang === l && st.segOn]}>
-                <Text style={[st.segText, { fontSize: 13 }, lang === l && st.segTextOn]}>{l.toUpperCase()}</Text>
+                <Text style={[st.segText, st.langText, lang === l && st.segTextOn]}>{l.toUpperCase()}</Text>
               </Pressable>
             ))}
           </View>
@@ -891,14 +1224,17 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
         </View>
         <Text style={st.h2}>{t('title')}</Text>
         <Text style={st.sub}>{t('subtitle')}</Text>
-        <View style={{ marginBottom: 14 }}>
-          <Seg options={['basic', 'adv'] as ('basic' | 'adv')[]} value={adv ? 'adv' : 'basic'} onChange={(v) => setAdv(v === 'adv')} labels={(v) => (v === 'adv' ? t('modeAdv') : t('modeBasic'))} />
-          {resetNote && (
-            <Pressable onPress={() => setResetNote(null)} style={st.noteBox}>
-              <Text style={st.noteText}>ⓘ {resetNote}</Text>
-            </Pressable>
-          )}
-        </View>
+        <TabBar tab={tab} onChange={setTab} dot={rail?.on ? 'rail' : null} />
+        {tab === 'measure' && (
+          <View style={{ marginBottom: 14 }}>
+            <Seg options={['basic', 'adv'] as ('basic' | 'adv')[]} value={adv ? 'adv' : 'basic'} onChange={(v) => setAdv(v === 'adv')} labels={(v) => (v === 'adv' ? t('modeAdv') : t('modeBasic'))} />
+            {resetNote && (
+              <Pressable onPress={() => setResetNote(null)} style={st.noteBox}>
+                <Text style={st.noteText}>ⓘ {resetNote}</Text>
+              </Pressable>
+            )}
+          </View>
+        )}
 
         <Modal visible={infoOpen} transparent animationType="fade" onRequestClose={() => setInfoOpen(false)} supportedOrientations={['portrait', 'landscape']}>
           <View style={st.modalBack}>
@@ -985,226 +1321,221 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           </View>
         </Modal>
 
-        <Card title={t('sensor')} right={<Text style={st.dim}>{liveRate ? `µT · ${fmt(liveRate, 1)} Hz` : 'µT'}</Text>}>
-          {available === false ? (
-            <Text style={st.dim}>{t('noSensor')}</Text>
-          ) : (
-            <>
-              <LivePlot samples={plotLive.s} auto={plotLive.a} width={chartW} height={150} show={showAxes} zoom={zoom} offset={liveOffset} decimalComma={lang === 'sl'} />
-              <View style={[st.liveRow, { flexWrap: 'nowrap', gap: GAP, marginTop: 16 }]}>
-                {(['x', 'y', 'z'] as LiveAxis[]).map(axisChip)}
-              </View>
-              <View style={[st.liveRow, { flexWrap: 'nowrap', gap: GAP }]}>
-                {axisChip('a')}
-                <Pressable onPress={showAllAxes} style={[st.axisChip, { width: colW, alignItems: 'center' }, allShown ? { borderColor: C.text } : [st.axisChipOff, { borderColor: C.text + '55' }]]}>
-                  <Text style={[st.axisChipText, { color: allShown ? C.text : C.dim }]}>{t('showAll')}</Text>
-                </Pressable>
-              </View>
-              {showAxes.a && (
-                <Text style={[st.dim, { marginTop: 4 }]}>{t('autoHint')}{autoAxisName ? ` (${t('mostly', { a: autoAxisName })})` : ''}.</Text>
+        {tab === 'measure' && (
+          <>
+            <Card title={t('sensor')} right={<Text style={st.dim}>{liveRate ? `µT · ${fmt(liveRate, 1)} Hz` : 'µT'}</Text>}>
+              {available === false ? (
+                <Text style={st.dim}>{t('noSensor')}</Text>
+              ) : (
+                <>
+                  <LivePlot samples={live} auto={liveAuto} width={chartW} height={150} show={showAxes} zoom={zoom} offset={liveOffset} decimalComma={lang === 'sl'} bg={bgBand} />
+                  <View style={[st.liveRow, { flexWrap: 'nowrap', gap: GAP, marginTop: 16 }]}>
+                    {(['x', 'y', 'z'] as LiveAxis[]).map(axisChip)}
+                  </View>
+                  <View style={[st.liveRow, { flexWrap: 'nowrap', gap: GAP }]}>
+                    {axisChip('a')}
+                    <Pressable onPress={showAllAxes} style={[st.axisChip, { width: colW, alignItems: 'center' }, allShown ? { borderColor: C.text } : [st.axisChipOff, { borderColor: C.text + '55' }]]}>
+                      <Text style={[st.axisChipText, { color: allShown ? C.text : C.dim }]}>{t('showAll')}</Text>
+                    </Pressable>
+                  </View>
+                  {showAxes.a && (
+                    <Text style={[st.dim, { marginTop: 4 }]}>{t('autoHint')}{autoAxisName ? ` (${t('mostly', { a: autoAxisName })})` : ''}.</Text>
+                  )}
+                  {liveMode && sensorMode && (
+                    <Text style={[st.dim, { marginTop: 4 }, sensorMode.attenuated && sensorMode.hurts && { color: C.warn }]}>
+                      {t('sensorMode')}: <Text style={{ fontWeight: '700', color: sensorMode.attenuated && sensorMode.hurts ? C.warn : C.text }}>{sensorMode.attenuated ? t('modeAttenuated') : t('modeNormal')}</Text>
+                      {` (${fmt(sensorMode.fs, 1)} Hz${liveMeas?.result.ok ? ` · ${t('noiseShort')} ${fmt(liveMeas.result.quality.noise, 3)} µT` : ''})`}
+                      {/* pri ~50 Hz vzorčenju se 50 Hz preslika blizu 0 Hz: glajenje ga ne oslabi */}
+                      {sensorMode.attenuated && sensorMode.hurts ? `. ${t('attenuatedHint')}` : ''}
+                    </Text>
+                  )}
+                  {adv && (<>
+                  <Text style={st.label}>{t('sensorWin')}</Text>
+                  <Seg options={SENSOR_WINDOWS} value={sensorWin} onChange={setSensorWin} labels={(v) => `${v} s`} />
+                  {sensorWin > 3 && <Text style={[st.dim, { marginTop: 4 }]}>{t('sensorWinHint')}</Text>}
+                  </>)}
+                  {adv && (<>
+                  <View style={[st.liveRow, { flexWrap: 'nowrap', gap: GAP }]}>
+                    <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Pressable onPress={() => setZoomIdx((i) => Math.max(0, i - 1))} style={[st.zoomBtn, zoomIdx === 0 && { opacity: 0.4 }]}>
+                      <Text style={st.zoomBtnText}>−</Text>
+                    </Pressable>
+                    <Text style={st.zoomText}>×{lang === 'sl' ? String(zoom).replace('.', ',') : zoom}</Text>
+                    <Pressable onPress={() => setZoomIdx((i) => Math.min(ZOOMS.length - 1, i + 1))} style={[st.zoomBtn, zoomIdx === ZOOMS.length - 1 && { opacity: 0.4 }]}>
+                      <Text style={st.zoomBtnText}>+</Text>
+                    </Pressable>
+                    </View>
+                    <Pressable
+                      onPress={centerAxis}
+                      disabled={!singleAxis}
+                      style={[st.centerBtn, liveOffset != null && st.centerBtnOn, !singleAxis && { opacity: 0.35 }]}
+                    >
+                      <Text style={[st.zoomBtnText, { fontSize: 14 }, liveOffset != null && { color: C.onAccent }]}>
+                        {liveOffset != null ? t('zero', { v: fmt(liveOffset, 1) }) : t('center')}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <Text style={st.label}>{t('sampling')}</Text>
+                  {Platform.OS === 'ios' ? (
+                    <Text style={[st.dim, { marginTop: 4 }]}>{t('samplingIos')}</Text>
+                  ) : (<>
+                    <Seg
+                      options={['uniform', 'random'] as ('uniform' | 'random')[]}
+                      value={randomSampling ? 'random' : 'uniform'}
+                      onChange={(v) => setRandomSampling(v === 'random')}
+                      labels={(v) => (v === 'uniform' ? t('samplingUniform') : t('samplingRandom'))}
+                    />
+                    <Text style={[st.dim, { marginTop: 4 }]}>{t('samplingNote')}</Text>
+                  </>)}
+                  {!singleAxis && (
+                    <Text style={[st.dim, { marginTop: 4 }]}>{t('centerHint')}</Text>
+                  )}
+                  </>)}
+                </>
               )}
-              {liveMode && sensorMode && (
-                <Text style={[st.dim, { marginTop: 4 }, sensorMode.attenuated && sensorMode.hurts && { color: C.warn }]}>
-                  {t('sensorMode')}: <Text style={{ fontWeight: '700', color: sensorMode.attenuated && sensorMode.hurts ? C.warn : C.text }}>{sensorMode.attenuated ? t('modeAttenuated') : t('modeNormal')}</Text>
-                  {` (${fmt(sensorMode.fs, 1)} Hz${liveMeas?.result.ok ? ` · ${t('noiseShort')} ${fmt(liveMeas.result.quality.noise, 3)} µT` : ''})`}
-                  {/* pri ~50 Hz vzorčenju se 50 Hz preslika blizu 0 Hz: glajenje ga ne oslabi */}
-                  {sensorMode.attenuated && sensorMode.hurts ? `. ${t('attenuatedHint')}` : ''}
+            </Card>
+
+            <Card title={t('measurement')}>
+              <Text style={st.label}>{t('conductor')}</Text>
+              <Seg options={['L1', 'L2', 'L3', 'N'] as PhaseLabel[]} value={phase} onChange={setPhase} />
+              {/* poljubna merilna mesta, npr. na površini ohišja */}
+              {adv && (<>
+              <View style={{ height: 6 }} />
+              <Seg options={['1', '2', '3', '4'] as PhaseLabel[]} value={phase} onChange={setPhase} />
+              </>)}
+              <Text style={st.label}>{liveMode ? t('window') : t('duration')}</Text>
+              <Seg options={DURATIONS} value={duration} onChange={setDuration} labels={(v) => `${v} s`} />
+              <Text style={st.label}>{t('mainsFreq')}</Text>
+              {/* izbrani gumb »Poljubno« postane vnosno polje */}
+              <View style={st.seg}>
+                {((adv ? ['auto', 50, 60, 'vfd', 'p'] : ['auto', 50, 60]) as FreqMode[]).map((o) => {
+                  const on = o === freqMode;
+                  if (o === 'p' && on) {
+                    return (
+                      <View key="p" style={[st.segItem, st.segOn, st.segInputItem, customFreq !== '' && !customOk && { borderColor: C.danger }]}>
+                        <TextInput
+                          value={customFreq}
+                          onChangeText={setCustomFreq}
+                          keyboardType="decimal-pad"
+                          selectTextOnFocus
+                          autoFocus
+                          style={st.segInput}
+                        />
+                        <Text style={[st.segText, { fontSize: 11 }]}>Hz</Text>
+                      </View>
+                    );
+                  }
+                  return (
+                    <Pressable key={String(o)} onPress={() => setFreqMode(o)} style={[st.segItem, on && st.segOn]}>
+                      <Text style={[st.segText, on && st.segTextOn]}>
+                        {o === 'p' ? t('customShort') : o === 'auto' ? (adv ? t('autoShort') : t('auto')) : o === 'vfd' ? t('vfdShort') : `${o}`}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {freqMode === 'auto' && (
+                <Text style={[st.dim, { marginTop: 4 }]}>
+                  {res && res.ok && res.autoDetected
+                    ? t('detected', { f: fmt(res.frequency, 2), n: fmt(res.nominal, res.nominal % 1 ? 1 : 0) })
+                    : t('choiceAmong', { list: AUTO_FREQS.map((f) => fmt(f, f % 1 ? 1 : 0)).join(', ') })}
                 </Text>
               )}
-              {adv && (<>
-              <Text style={st.label}>{t('sensorWin')}</Text>
-              <Seg options={SENSOR_WINDOWS} value={sensorWin} onChange={setSensorWin} labels={(v) => `${v} s`} />
-              <View style={{ height: 6 }} />
-              <Seg options={[1, 2]} value={sensorEvery} onChange={setSensorEvery} labels={(v) => (v === 1 ? t('everyAll') : t('everyTwo'))} />
-              {(sensorWin > 3 || sensorEvery > 1) && <Text style={[st.dim, { marginTop: 4 }]}>{t('sensorWinHint')}</Text>}
-              </>)}
-              {adv && (<>
-              <View style={[st.liveRow, { flexWrap: 'nowrap', gap: GAP }]}>
-                <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                <Pressable onPress={() => setZoomIdx((i) => Math.max(0, i - 1))} style={[st.zoomBtn, zoomIdx === 0 && { opacity: 0.4 }]}>
-                  <Text style={st.zoomBtnText}>−</Text>
-                </Pressable>
-                <Text style={st.zoomText}>×{zoom}</Text>
-                <Pressable onPress={() => setZoomIdx((i) => Math.min(ZOOMS.length - 1, i + 1))} style={[st.zoomBtn, zoomIdx === ZOOMS.length - 1 && { opacity: 0.4 }]}>
-                  <Text style={st.zoomBtnText}>+</Text>
-                </Pressable>
-                </View>
-                <Pressable
-                  onPress={centerAxis}
-                  disabled={!singleAxis}
-                  style={[st.centerBtn, liveOffset != null && st.centerBtnOn, !singleAxis && { opacity: 0.35 }]}
-                >
-                  <Text style={[st.zoomBtnText, { fontSize: 14 }, liveOffset != null && { color: C.onAccent }]}>
-                    {liveOffset != null ? t('zero', { v: fmt(liveOffset, 1) }) : t('center')}
-                  </Text>
-                </Pressable>
-              </View>
-              <Text style={st.label}>{t('sampling')}</Text>
-              {Platform.OS === 'ios' ? (
-                <Text style={[st.dim, { marginTop: 4 }]}>{t('samplingIos')}</Text>
-              ) : (<>
-                <Seg
-                  options={['uniform', 'random'] as ('uniform' | 'random')[]}
-                  value={randomSampling ? 'random' : 'uniform'}
-                  onChange={(v) => setRandomSampling(v === 'random')}
-                  labels={(v) => (v === 'uniform' ? t('samplingUniform') : t('samplingRandom'))}
-                />
-                <Text style={[st.dim, { marginTop: 4 }]}>{t('samplingNote')}</Text>
-              </>)}
-              {!singleAxis && (
-                <Text style={[st.dim, { marginTop: 4 }]}>{t('centerHint')}</Text>
+              {freqMode === 'vfd' && (
+                <Text style={[st.dim, { marginTop: 4 }]}>
+                  {res && res.ok && res.altFrequency
+                    ? t('vfdAlt', { f: fmt(Math.min(res.frequency, res.altFrequency), 2), g: fmt(Math.max(res.frequency, res.altFrequency), 2) })
+                    : res && res.ok && res.bandMax
+                    ? t('vfdDetected', { f: fmt(res.frequency, 2), a: fmt(VFD_RANGE.lo, 0), b: fmt(res.bandMax, 0) })
+                    : t('vfdInfo', { a: fmt(VFD_RANGE.lo, 0) })}
+                </Text>
               )}
-              </>)}
-            </>
-          )}
-        </Card>
-
-        <Card title={t('measurement')}>
-          <Text style={st.label}>{t('conductor')}</Text>
-          <Seg options={['L1', 'L2', 'L3', 'N'] as PhaseLabel[]} value={phase} onChange={setPhase} />
-          {/* poljubna merilna mesta, npr. na površini ohišja */}
-          {adv && (<>
-          <View style={{ height: 6 }} />
-          <Seg options={['1', '2', '3', '4'] as PhaseLabel[]} value={phase} onChange={setPhase} />
-          </>)}
-          <Text style={st.label}>{liveMode ? t('window') : t('duration')}</Text>
-          <Seg options={DURATIONS} value={duration} onChange={setDuration} labels={(v) => `${v} s`} />
-          <Text style={st.label}>{t('mainsFreq')}</Text>
-          {/* izbrani gumb »Poljubno« postane vnosno polje */}
-          <View style={st.seg}>
-            {((adv ? ['auto', 50, 60, 'vfd', 'p'] : ['auto', 50, 60]) as FreqMode[]).map((o) => {
-              const on = o === freqMode;
-              if (o === 'p' && on) {
-                return (
-                  <View key="p" style={[st.segItem, st.segOn, st.segInputItem, customFreq !== '' && !customOk && { borderColor: C.danger }]}>
-                    <TextInput
-                      value={customFreq}
-                      onChangeText={setCustomFreq}
-                      keyboardType="decimal-pad"
-                      selectTextOnFocus
-                      autoFocus
-                      style={st.segInput}
-                    />
-                    <Text style={[st.segText, { fontSize: 11 }]}>Hz</Text>
-                  </View>
-                );
-              }
-              return (
-                <Pressable key={String(o)} onPress={() => setFreqMode(o)} style={[st.segItem, on && st.segOn]}>
-                  <Text style={[st.segText, on && st.segTextOn]}>
-                    {o === 'p' ? t('customShort') : o === 'auto' ? (adv ? t('autoShort') : t('auto')) : o === 'vfd' ? t('vfdShort') : `${o}`}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          {freqMode === 'auto' && (
-            <Text style={[st.dim, { marginTop: 4 }]}>
-              {res && res.ok && res.autoDetected
-                ? t('detected', { f: fmt(res.frequency, 2), n: fmt(res.nominal, res.nominal % 1 ? 1 : 0) })
-                : t('choiceAmong', { list: AUTO_FREQS.map((f) => fmt(f, f % 1 ? 1 : 0)).join(', ') })}
-            </Text>
-          )}
-          {freqMode === 'vfd' && (
-            <Text style={[st.dim, { marginTop: 4 }]}>
-              {res && res.ok && res.altFrequency
-                ? t('vfdAlt', { f: fmt(Math.min(res.frequency, res.altFrequency), 2), g: fmt(Math.max(res.frequency, res.altFrequency), 2) })
-                : res && res.ok && res.bandMax
-                ? t('vfdDetected', { f: fmt(res.frequency, 2), a: fmt(VFD_RANGE.lo, 0), b: fmt(res.bandMax, 0) })
-                : t('vfdInfo', { a: fmt(VFD_RANGE.lo, 0) })}
-            </Text>
-          )}
-          {freqMode === 'p' && (
-            <Text style={[st.dim, { marginTop: 4 }]}>
-              {customOk ? t('searching', { a: fmt(nominal - span, 2), b: fmt(nominal + span, 2) }) : t('enterFreq')}
-            </Text>
-          )}
-          <Text style={st.label}>{t('nameLabel')}</Text>
-          <TextInput
-            value={measName}
-            onChangeText={setMeasName}
-            placeholder={t('namePh')}
-            placeholderTextColor={C.dim}
-            style={st.nameInput}
-            maxLength={40}
-            returnKeyType="done"
-          />
-          <View style={{ height: 14 }} />
-          {liveMode ? (
-            <>
-              <View style={st.progress}><View style={[st.progressBar, { width: `${Math.min(100, liveFill * 100)}%` }]} /></View>
-              <Text style={st.dim}>
-                {liveFill < 0.97
-                  ? t('liveFilling', { a: fmt(liveFill * duration, 0), b: duration })
-                  : t('liveFull', { b: duration })}
-                {' '}{t('afterMove')}
-              </Text>
-              {adv && (
+              {freqMode === 'p' && (
+                <Text style={[st.dim, { marginTop: 4 }]}>
+                  {customOk ? t('searching', { a: fmt(nominal - span, 2), b: fmt(nominal + span, 2) }) : t('enterFreq')}
+                </Text>
+              )}
+              <Text style={st.label}>{t('nameLabel')}</Text>
+              <TextInput
+                value={measName}
+                onChangeText={setMeasName}
+                placeholder={t('namePh')}
+                placeholderTextColor={C.dim}
+                style={st.nameInput}
+                maxLength={40}
+                returnKeyType="done"
+              />
+              <View style={{ height: 14 }} />
+              {liveMode ? (
                 <>
+                  <View style={st.progress}><View style={[st.progressBar, { width: `${Math.min(100, liveFill * 100)}%` }]} /></View>
+                  <Text style={st.dim}>
+                    {liveFill < 0.97
+                      ? t('liveFilling', { a: fmt(liveFill * duration, 0), b: duration })
+                      : t('liveFull', { b: duration })}
+                    {' '}{t('afterMove')}
+                  </Text>
                   <View style={{ height: 8 }} />
-                  <Btn
-                    title={bg ? t('bgForget', { v: fmt(bg.level, 2) }) : t('bgSave')}
-                    kind="ghost"
-                    disabled={!bg && !(liveMeas && liveMeas.samples.length >= 100)}
-                    onPress={() => {
-                      if (bg) { setBg(null); return; }
-                      if (!liveMeas) return;
-                      setBg({ samples: liveMeas.samples, level: backgroundLevel(liveMeas.samples) });
-                      clearLive();
-                    }}
-                  />
-                  <Text style={[st.dim, { marginTop: 4 }]}>{bg ? t('bgActive') : t('bgHint')}</Text>
+                  <View style={st.row}>
+                    <View style={{ flex: 1 }}><Btn title={t('clear')} kind="ghost" onPress={clearLive} /></View>
+                    <View style={{ width: 8 }} />
+                    <View style={{ flex: 1 }}><Btn title={t('stop')} kind="danger" onPress={toggleLive} /></View>
+                  </View>
+                </>
+              ) : recProgress !== null ? (
+                <>
+                  <View style={st.progress}><View style={[st.progressBar, { width: `${Math.min(100, recProgress * 100)}%` }]} /></View>
+                  <Text style={st.dim}>{t('measuring', { a: fmt(recProgress * duration, 0), b: duration })}</Text>
+                  <View style={{ height: 8 }} />
+                  <Btn title={t('cancel')} kind="ghost" onPress={cancel} />
+                </>
+              ) : (
+                <View style={st.row}>
+                  <View style={{ flex: 1.2 }}><Btn title={t('live')} onPress={toggleLive} disabled={!available || busy || (freqMode === 'p' && !customOk)} /></View>
+                  <View style={{ width: 8 }} />
+                  <View style={{ flex: 1.2 }}><Btn title={busy ? t('computing') : t('measureN', { d: duration })} kind="ghost" onPress={start} disabled={!available || busy || (freqMode === 'p' && !customOk)} /></View>
+                  <View style={{ width: 8 }} />
+                  <View style={{ flex: 1 }}><Btn title={t('demo')} kind="ghost" onPress={demo} disabled={busy} /></View>
+                </View>
+              )}
+              {/* ozadje: posname se posebej, potem ostane kot črta na grafih */}
+              {adv && available && recProgress === null && (
+                <>
+                  <Text style={[st.label, { marginTop: 18 }]}>{t('bgLevel')}</Text>
+                  {bgProgress !== null ? (
+                    <>
+                      <View style={st.progress}><View style={[st.progressBar, { width: `${Math.min(100, bgProgress * 100)}%` }]} /></View>
+                      <Text style={[st.dim, { marginBottom: 8 }]}>{t('bgRecording', { a: fmt(Math.min(1, bgProgress) * bgSeconds, 0), b: bgSeconds })}</Text>
+                      <Btn title={t('cancel')} kind="ghost" onPress={cancelBg} />
+                    </>
+                  ) : bg ? (
+                    <View style={st.row}>
+                      <View style={{ flex: 1 }}><Btn title={t('bgAgain')} kind="ghost" onPress={startBg} /></View>
+                      <View style={{ width: 8 }} />
+                      <View style={{ flex: 1 }}><Btn title={t('bgDelete')} kind="danger" onPress={() => setBg(null)} /></View>
+                    </View>
+                  ) : (
+                    <Btn title={t('bgRecord', { d: bgSeconds })} kind="ghost" onPress={startBg} />
+                  )}
+                  {bgProgress === null && (
+                    <Text style={[st.dim, { marginTop: 6 }]}>
+                      {bg ? t('bgActive', { t: `${pad2(new Date(bg.ts).getHours())}:${pad2(new Date(bg.ts).getMinutes())}`, v: fmt(bg.level, 2) }) : t('bgHint')}
+                    </Text>
+                  )}
                 </>
               )}
-              <View style={{ height: 8 }} />
-              <View style={st.row}>
-                <View style={{ flex: 1 }}><Btn title={t('clear')} kind="ghost" onPress={clearLive} /></View>
-                <View style={{ width: 8 }} />
-                <View style={{ flex: 1 }}><Btn title={t('stop')} kind="danger" onPress={toggleLive} /></View>
-              </View>
-            </>
-          ) : recProgress !== null ? (
-            <>
-              <View style={st.progress}><View style={[st.progressBar, { width: `${Math.min(100, recProgress * 100)}%` }]} /></View>
-              <Text style={st.dim}>{t('measuring', { a: fmt(recProgress * duration, 0), b: duration })}</Text>
-              <View style={{ height: 8 }} />
-              <Btn title={t('cancel')} kind="ghost" onPress={cancel} />
-            </>
-          ) : (
-            <View style={st.row}>
-              <View style={{ flex: 1.2 }}><Btn title={t('live')} onPress={toggleLive} disabled={!available || busy || (freqMode === 'p' && !customOk)} /></View>
-              <View style={{ width: 8 }} />
-              <View style={{ flex: 1.2 }}><Btn title={busy ? t('computing') : t('measureN', { d: duration })} kind="ghost" onPress={start} disabled={!available || busy || (freqMode === 'p' && !customOk)} /></View>
-              <View style={{ width: 8 }} />
-              <View style={{ flex: 1 }}><Btn title={t('demo')} kind="ghost" onPress={demo} disabled={busy} /></View>
-            </View>
-          )}
-        </Card>
-
-        {liveMeas && (
-          // trak čez celo širino; stolpci stalne širine, da besedilo ne skače
-          <Pressable onPress={() => setViewLive(true)} style={[st.liveBar, showingLive && st.liveBarOn]}>
-            {(() => {
-              const r = liveMeas.result;
-              const col = showingLive ? C.onAccent : C.text;
-              const cells = [
-                r.ok ? `${fmt(r.frequency, 2)} Hz` : '–',
-                r.ok ? `THD ${fmt(r.thdF, 1)} %` : 'THD –',
-                r.ok ? `CF ${fmt(r.crest, 2)}` : 'CF –',
-              ];
-              return (
-                <>
-                  <Text numberOfLines={1} style={[st.liveBarText, st.liveBarHead, { color: col }]}>{liveMode ? '● ' : '❚❚ '}{t('live')}</Text>
-                  {cells.map((c, i) => (
-                    <Text key={i} numberOfLines={1} style={[st.liveBarText, st.liveBarCell, i === 1 && { flex: 1.25 }, { color: col }]}>{c}</Text>
-                  ))}
-                </>
-              );
-            })()}
-          </Pressable>
+            </Card>
+          </>
         )}
 
-        {(available !== false || measurements.length > 0 || archive.length > 0) && (
+        {tab !== 'rail' && liveBar}
+        {/* other tabs: which measurement is shown, and Start when live measurement is off */}
+        {(tab === 'field' || tab === 'space' || tab === 'spec') && measurements.length > 0 && <View style={{ marginBottom: 14 }}>{chips}</View>}
+        {(tab === 'field' || tab === 'space' || tab === 'spec') && !liveMode && recProgress === null && available && (
+          <View style={{ marginBottom: 14 }}><Btn title={t('live')} onPress={toggleLive} disabled={busy || (freqMode === 'p' && !customOk)} /></View>
+        )}
+
+        {tab === 'measure' && (available !== false || measurements.length > 0 || archive.length > 0) && (
           <Card
             title={t('savedTitle')}
             right={
@@ -1213,30 +1544,12 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
               </Pressable>
             }
           >
-            <View style={[st.chips, { marginBottom: 0 }]}>
-              {liveMeas && (
-                <Pressable onPress={() => setViewLive(true)} style={[st.chip, showingLive && st.chipOn]}>
-                  <Text style={[st.chipText, showingLive && { color: C.onAccent, fontWeight: '600' }]}>{t('live')}</Text>
-                </Pressable>
-              )}
-              {measurements.map((m) => {
-                const on = !showingLive && saved?.id === m.id;
-                return (
-                  <Pressable
-                    key={m.id}
-                    onPress={() => { setSelectedId(on ? null : m.id); setViewLive(false); }}
-                    style={[st.chip, on && st.chipOn]}
-                  >
-                    <Text style={[st.chipText, on && { color: C.onAccent, fontWeight: '600' }]}>{labelOf(m)}</Text>
-                  </Pressable>
-                );
-              })}
-            </View>
+            {chips}
             <Text style={[st.dim, { marginTop: measurements.length ? 8 : 0 }]}>{measurements.length ? t('savedHint') : t('savedEmpty')}</Text>
           </Card>
         )}
 
-        {selected && res && !res.ok && (
+        {(tab === 'measure' || tab === 'field' || tab === 'spec') && selected && res && !res.ok && (
           <Card title={`${t('result')} · ${labelOf(selected)}`}>
             <Text style={st.warn}>{msgText(res.error)}</Text>
             {!showingLive && (
@@ -1248,23 +1561,25 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           </Card>
         )}
 
-        {selected && res && res.ok && (
+        {tab !== 'rail' && selected?.demo && res?.ok && (
+          <View style={st.demoBanner}>
+            <Text style={st.demoTitle}>DEMO</Text>
+            <Text style={st.demoText}>{t('demoBanner')}</Text>
+          </View>
+        )}
+
+        {tab === 'measure' && selected && res && res.ok && (
           <>
-            {selected.demo && (
-              <View style={st.demoBanner}>
-                <Text style={st.demoTitle}>DEMO</Text>
-                <Text style={st.demoText}>{t('demoBanner')}</Text>
-              </View>
-            )}
             <Card title={`${t('waveform')} · ${labelOf(selected)}`} right={<Text style={st.dim}>{`${res.nSamples} ${t('samplesShort')} · ${fmt(res.duration, 0)} s`}</Text>}>
               <WaveformPlot
                 series={[
+                  ...(bgLines ? [{ waveform: bgLines.waveform, color: C.text, width: 1.6, dash: '5,4' }] : []),
                   ...(avgOn && avg && showingLive ? [{ waveform: avg.w, color: C.text, width: 1.4 }] : []),
                   ...(refAvg ? [{ waveform: refAvg, color: C.phases[5], width: 1.6 }] : []),
                   ...(refTrace ? [{ waveform: refTrace, color: C.even, width: 1.6 }] : []),
                   { waveform: res.waveform, color: C.accentText },
                 ]}
-                shiftFrom={(avgOn && avg && showingLive ? 1 : 0) + (refAvg ? 1 : 0) + (refTrace ? 1 : 0)}
+                shiftFrom={(bgLines ? 1 : 0) + (avgOn && avg && showingLive ? 1 : 0) + (refAvg ? 1 : 0) + (refTrace ? 1 : 0)}
                 points={res.points} width={chartW} height={215} frequency={res.frequency} decimalComma={lang === 'sl'} yMax={lockedY ?? undefined}
                 stream={adv && showingLive && liveMode && streamOn && live.length ? (() => {
                   // vsak nov vzorec postavimo na njegovo mesto v periodi (faza iz zadnjega izračuna)
@@ -1285,6 +1600,11 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
                   return out;
                 })() : undefined}
               />
+              {bgOn && (
+                <Text style={[st.dim, { marginTop: 4, color: C.text }]}>
+                  {bgLines ? t('bgCurve', { v: fmt(bgLines.peak, bgLines.peak < 10 ? 2 : 1) }) : t('bgNone', { f: fmt(res.nominal, res.nominal % 1 ? 1 : 0) })}
+                </Text>
+              )}
               {adv && (
                 <View style={st.toggleRow}>
                   {showingLive && liveMode && (
@@ -1401,66 +1721,15 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
               </View>
             </Card>
 
-            <Card title={t('fieldCard')}>
-              {(() => {
-                const r = parseFloat(distText.replace(',', '.'));
-                const rOk = Number.isFinite(r) && r > 0 && r < 1000;
-                const amps = rOk ? 0.05 * r * res.resultant : null; // I = 2π·r·B/µ0
-                const pctTxt = (x: number) => (x < 0.001 ? '< 0,1' : fmt(x * 100, x < 0.1 ? 1 : 0));
-                return (
-                  <>
-                    <View style={st.metrics}>
-                      <Metric big label={t('resultant')} value={fmt(res.resultant, 1)} unit="µT" />
-                      <Metric big label={t('currentEst')} value={amps == null ? '–' : fmt(amps, amps < 10 ? 2 : amps < 100 ? 1 : 0)} unit="A" />
-                    </View>
-                    {adv && bg && (
-                      <View style={st.metrics}>
-                        <Metric label={t('bgLevel')} value={fmt(bg.level, 2)} unit="µT" />
-                        <Metric label={t('bgRatio')} value={fmt(res.resultant / bg.level, 1)} unit="×" />
-                      </View>
-                    )}
-                    <Text style={st.label}>{t('distance')}</Text>
-                    <View style={[st.freqBox, { alignSelf: 'flex-start', marginLeft: 0 }]}>
-                      <TextInput
-                        value={distText}
-                        onChangeText={setDistText}
-                        keyboardType="decimal-pad"
-                        style={st.freqInput}
-                      />
-                      <Text style={st.dim}>cm</Text>
-                    </View>
-                    <Text style={[st.dim, { marginTop: 6 }]}>{t('currentNote')}</Text>
-                    {/* izpostavljenost: privzeto skrito, razpre se s tapom */}
-                    <Pressable onPress={() => setExpOpen((v) => !v)} hitSlop={6}>
-                      <Text style={[st.label, { fontWeight: '600' }]}>{expOpen ? '▾ ' : '▸ '}{t('exposure')}</Text>
-                    </Pressable>
-                    {expOpen && (<>
-                    <View style={st.metrics}>
-                      <Metric label={t('expPublic', { b: fmt(icnirpRef(res.frequency, false), 0) })} value={pctTxt(res.exposure.public)} unit="%" />
-                      <Metric label={t('expOcc', { b: fmt(icnirpRef(res.frequency, true), 0) })} value={pctTxt(res.exposure.occupational)} unit="%" />
-                    </View>
-                    <Text style={[st.dim, { marginTop: 4 }]}>{t('exposureNote')}</Text>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 16, marginTop: 6 }}>
-                      <Pressable onPress={() => Linking.openURL(ICNIRP_URL)} hitSlop={6}><Text style={st.link}>ICNIRP 2010 (PDF) ↗</Text></Pressable>
-                      <Pressable onPress={() => Linking.openURL(EU_URL)} hitSlop={6}><Text style={st.link}>{t('euDirective')} ↗</Text></Pressable>
-                    </View>
-                    </>)}
-                  </>
-                );
-              })()}
-            </Card>
-
-            {adv && res.space && <SpaceCard key={theme} space={res.space} width={chartW} />}
-
             {adv && showingLive && trend.length > 1 && (
               <Card title={t('trend')} right={<Text style={st.dim}><Text style={{ color: C.accentText, fontWeight: '600' }}>━ RMS µT</Text>{'   '}<Text style={{ color: C.z, fontWeight: '600' }}>━ THD %</Text></Text>}>
-                <TrendPlot data={trend} width={chartW} height={140} decimalComma={lang === 'sl'} scale={scales.trend} />
+                <TrendPlot data={trend} width={chartW} height={140} decimalComma={lang === 'sl'} scale={scales.trend} bgRms={bgOn ? covRms(bgOn.cov, res.direction) : undefined} />
                 <LinLog label={t('yScale')} value={scales.trend} onChange={(v) => setScale('trend', v)} />
               </Card>
             )}
 
             <Card title={t('harmonics')} right={<Text style={st.dim}>{t('pctFund')}</Text>}>
-              <HarmonicBars harmonics={res.harmonics} count={barCount} width={chartW} height={150} scale={scales.harm} decimalComma={lang === 'sl'} />
+              <HarmonicBars harmonics={res.harmonics} count={barCount} width={chartW} height={150} scale={scales.harm} decimalComma={lang === 'sl'} bg={bgLines?.pct} />
               <LinLog label={t('yScale')} value={scales.harm} onChange={(v) => setScale('harm', v)} />
               <View style={st.legendRow}>
               <View style={[st.legend, { flex: 1 }]}>
@@ -1468,6 +1737,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
                 <Text style={{ color: C.even }}>{t('even')}</Text>
                 <Text style={{ color: C.text }}>{t('triplen')}</Text>
                 <Text style={{ color: C.faded }}>{t('faded')}</Text>
+                {bgLines && <Text style={{ color: C.text }}>{t('bgBars')}</Text>}
               </View>
                 {/* rdeča zvezdica: izračunanih je manj harmonikov, kot jih prikazuje graf; vedno izrisana, da nič ne skače */}
                 <Text style={{ color: C.danger, fontWeight: '700', fontSize: 18, width: 12, textAlign: 'right', marginTop: 4, opacity: res.maxHarmonic < barCount ? 1 : 0 }}>*</Text>
@@ -1498,52 +1768,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
               </>)}
               <Text style={[st.dim, { marginTop: 6 }]}>{t('harmNote')}</Text>
             </Card>
-
-            {adv && spec && (
-              <Card title={t('spectrum')} right={<Text style={st.dim}>µT RMS</Text>}>
-                <SpectrumPlot {...spec} width={chartW} height={190} decimalComma={lang === 'sl'} bgAmp={bgAmp} scale={scales.spec} />
-                <LinLog label={t('yScale')} value={scales.spec} onChange={(v) => setScale('spec', v)} />
-                <View style={st.legend}>
-                  <Text style={{ color: C.odd }}>{t('specOdd')}</Text>
-                  <Text style={{ color: C.even }}>{t('specEven')}</Text>
-                  {bgAmp && <Text style={{ color: C.text }}>{t('specBg')}</Text>}
-                </View>
-                <Text style={[st.dim, { marginTop: 6 }]}>{t('specNote', { f: fmt(spec.fsHalf, 1) })}</Text>
-                {/* razlaga preslikave z dejanskimi številkami te meritve */}
-                <Pressable onPress={() => setAliasOpen((v) => !v)} hitSlop={6} style={{ marginTop: 8 }}>
-                  <Text style={st.link}>{aliasOpen ? '▾ ' : '▸ '}{t('aliasH', { h: fmt(spec.fsHalf, 0) })}</Text>
-                </Pressable>
-                {aliasOpen && (() => {
-                  const fs2 = spec.fsHalf * 2;
-                  const rows = [1, 2, 3, 4, 5, 6, 7].map((n) => {
-                    const real = n * res.frequency;
-                    const k = Math.round(real / fs2);
-                    return { n, real, k, seen: Math.abs(real - k * fs2) };
-                  });
-                  return (
-                    <View style={{ marginTop: 6 }}>
-                      <Text style={[st.text, { lineHeight: 20 }]}>{t('aliasText', { fs: fmt(fs2, 1), h: fmt(spec.fsHalf, 1) })}</Text>
-                      <View style={[st.tableHead, { marginTop: 8 }]}>
-                        <Text style={[st.th, { flex: 0.5 }]}>n</Text>
-                        <Text style={[st.th, { flex: 1 }]}>{t('aliasReal')}</Text>
-                        <Text style={[st.th, { flex: 1.6 }]}>{t('aliasCalc')}</Text>
-                        <Text style={[st.th, { flex: 1 }]}>{t('aliasSeen')}</Text>
-                      </View>
-                      {rows.map((r) => (
-                        <View key={r.n} style={st.tr}>
-                          <Text style={[st.td, { flex: 0.5, color: r.n % 2 ? C.odd : C.even }]}>{r.n}</Text>
-                          <Text style={[st.td, { flex: 1 }]}>{fmt(r.real, 1)} Hz</Text>
-                          <Text style={[st.td, { flex: 1.6 }]}>{r.k === 0 ? '–' : `|${fmt(r.real, 1)} − ${r.k}·${fmt(fs2, 1)}|`}</Text>
-                          <Text style={[st.td, { flex: 1 }]}>{fmt(r.seen, 1)} Hz</Text>
-                        </View>
-                      ))}
-                      <Text style={[st.dim, { marginTop: 8 }]}>{t('aliasMore')}</Text>
-                      <Pressable onPress={() => Linking.openURL(ALIAS_URL)} hitSlop={6}><Text style={st.link}>Wikipedia: Aliasing ↗</Text></Pressable>
-                    </View>
-                  );
-                })()}
-              </Card>
-            )}
 
             <Card title={adv ? t('quality') : t('warnings')}>
               {adv && (<>
@@ -1590,7 +1814,126 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           </>
         )}
 
-        {ok.length >= 2 && <Compare items={ok} chartW={chartW} onClear={askClearSaved} />}
+        {tab === 'field' && selected && res && res.ok && (
+          <Card title={t('fieldCard')}>
+            {(() => {
+              const r = parseFloat(distText.replace(',', '.'));
+              const rOk = Number.isFinite(r) && r > 0 && r < 1000;
+              const amps = rOk ? 0.05 * r * res.resultant : null; // I = 2π·r·B/µ0
+              const pctTxt = (x: number) => (x < 0.001 ? '< 0,1' : fmt(x * 100, x < 0.1 ? 1 : 0));
+              return (
+                <>
+                  <View style={st.metrics}>
+                    <Metric big label={t('resultant')} value={fmt(res.resultant, 1)} unit="µT" />
+                    <Metric big label={t('currentEst')} value={amps == null ? '–' : fmt(amps, amps < 10 ? 2 : amps < 100 ? 1 : 0)} unit="A" />
+                  </View>
+                  {adv && bg && (
+                    <View style={st.metrics}>
+                      <Metric label={t('bgLevel')} value={fmt(bg.level, 2)} unit="µT" />
+                      <Metric label={t('bgRatio')} value={fmt(res.resultant / bg.level, 1)} unit="×" />
+                    </View>
+                  )}
+                  <Text style={st.label}>{t('distance')}</Text>
+                  <View style={[st.freqBox, { alignSelf: 'flex-start', marginLeft: 0 }]}>
+                    <TextInput
+                      value={distText}
+                      onChangeText={setDistText}
+                      keyboardType="decimal-pad"
+                      style={st.freqInput}
+                    />
+                    <Text style={st.dim}>cm</Text>
+                  </View>
+                  <Text style={[st.dim, { marginTop: 6 }]}>{t('currentNote')}</Text>
+                  {/* izpostavljenost: privzeto skrito, razpre se s tapom */}
+                  <Pressable onPress={() => setExpOpen((v) => !v)} hitSlop={6}>
+                    <Text style={[st.label, { fontWeight: '600' }]}>{expOpen ? '▾ ' : '▸ '}{t('exposure')}</Text>
+                  </Pressable>
+                  {expOpen && (<>
+                  <View style={st.metrics}>
+                    <Metric label={t('expPublic', { b: fmt(icnirpRef(res.frequency, false), 0) })} value={pctTxt(res.exposure.public)} unit="%" />
+                    <Metric label={t('expOcc', { b: fmt(icnirpRef(res.frequency, true), 0) })} value={pctTxt(res.exposure.occupational)} unit="%" />
+                  </View>
+                  <Text style={[st.dim, { marginTop: 4 }]}>{t('exposureNote')}</Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 16, marginTop: 6 }}>
+                    <Pressable onPress={() => Linking.openURL(ICNIRP_URL)} hitSlop={6}><Text style={st.link}>ICNIRP 2010 (PDF) ↗</Text></Pressable>
+                    <Pressable onPress={() => Linking.openURL(EU_URL)} hitSlop={6}><Text style={st.link}>{t('euDirective')} ↗</Text></Pressable>
+                  </View>
+                  </>)}
+                </>
+              );
+            })()}
+          </Card>
+        )}
+
+        {tab === 'space' && (
+          <LiveSpace
+            active={liveMode && (showingLive || !selected)}
+            source={anaRef}
+            nominal={typeof nomArg === 'object' && !Array.isArray(nomArg) ? null : nomArg}
+            known={liveF?.arg === nomArg ? liveF.f : null}
+            full={(res?.ok && res.space) || null}
+            fullFrom={selected?.samples[0]?.t ?? 0}
+            bg={bgField}
+            width={chartW}
+            theme={theme}
+          />
+        )}
+
+        {tab === 'spec' && res?.ok && spec && (
+          <Card title={t('spectrum')} right={<Text style={st.dim}>µT RMS</Text>}>
+            <SpectrumPlot {...spec} width={chartW} height={190} decimalComma={lang === 'sl'} bgAmp={bgAmp} scale={scales.spec} />
+            <LinLog label={t('yScale')} value={scales.spec} onChange={(v) => setScale('spec', v)} />
+            <View style={st.legend}>
+              <Text style={{ color: C.odd }}>{t('specOdd')}</Text>
+              <Text style={{ color: C.even }}>{t('specEven')}</Text>
+              {bgAmp && <Text style={{ color: C.text }}>{t('specBg')}</Text>}
+            </View>
+            <Text style={[st.dim, { marginTop: 6 }]}>{t('specNote', { f: fmt(spec.fsHalf, 1) })}</Text>
+            {/* razlaga preslikave z dejanskimi številkami te meritve */}
+            <Pressable onPress={() => setAliasOpen((v) => !v)} hitSlop={6} style={{ marginTop: 8 }}>
+              <Text style={st.link}>{aliasOpen ? '▾ ' : '▸ '}{t('aliasH', { h: fmt(spec.fsHalf, 0) })}</Text>
+            </Pressable>
+            {aliasOpen && (() => {
+              const fs2 = spec.fsHalf * 2;
+              const rows = [1, 2, 3, 4, 5, 6, 7].map((n) => {
+                const real = n * res.frequency;
+                const k = Math.round(real / fs2);
+                return { n, real, k, seen: Math.abs(real - k * fs2) };
+              });
+              return (
+                <View style={{ marginTop: 6 }}>
+                  <Text style={[st.text, { lineHeight: 20 }]}>{t('aliasText', { fs: fmt(fs2, 1), h: fmt(spec.fsHalf, 1) })}</Text>
+                  <View style={[st.tableHead, { marginTop: 8 }]}>
+                    <Text style={[st.th, { flex: 0.5 }]}>n</Text>
+                    <Text style={[st.th, { flex: 1 }]}>{t('aliasReal')}</Text>
+                    <Text style={[st.th, { flex: 1.6 }]}>{t('aliasCalc')}</Text>
+                    <Text style={[st.th, { flex: 1 }]}>{t('aliasSeen')}</Text>
+                  </View>
+                  {rows.map((r) => (
+                    <View key={r.n} style={st.tr}>
+                      <Text style={[st.td, { flex: 0.5, color: r.n % 2 ? C.odd : C.even }]}>{r.n}</Text>
+                      <Text style={[st.td, { flex: 1 }]}>{fmt(r.real, 1)} Hz</Text>
+                      <Text style={[st.td, { flex: 1.6 }]}>{r.k === 0 ? '–' : `|${fmt(r.real, 1)} − ${r.k}·${fmt(fs2, 1)}|`}</Text>
+                      <Text style={[st.td, { flex: 1 }]}>{fmt(r.seen, 1)} Hz</Text>
+                    </View>
+                  ))}
+                  <Text style={[st.dim, { marginTop: 8 }]}>{t('aliasMore')}</Text>
+                  <Pressable onPress={() => Linking.openURL(ALIAS_URL)} hitSlop={6}><Text style={st.link}>Wikipedia: Aliasing ↗</Text></Pressable>
+                </View>
+              );
+            })()}
+          </Card>
+        )}
+
+        {(tab === 'field' || tab === 'spec') && !selected && (
+          <Card title={t(tab === 'field' ? 'fieldCard' : 'spectrum')}><Text style={st.dim}>{t(available === false ? 'noSensor' : liveMode ? 'tabWait' : 'tabNone')}</Text></Card>
+        )}
+
+        {tab === 'rail' && (available === false
+          ? <Card title={t('railCard')}><Text style={st.dim}>{t('noSensor')}</Text></Card>
+          : <RailCard rail={rail} onStart={startRail} onStop={stopRail} getTilt={getTilt} width={chartW} theme={theme} />)}
+
+        {tab === 'measure' && ok.length >= 2 && <Compare items={ok} chartW={chartW} onClear={askClearSaved} />}
 
         <Text style={[st.dim, { textAlign: 'center', marginTop: 8 }]}>{t('footer')}</Text>
         <Text style={[st.dim, { textAlign: 'center', marginTop: 4, fontSize: 11 }]}>{`v${APP_VERSION} · ${BUILD}`}</Text>
@@ -1713,17 +2056,19 @@ export default function App() {
 
 const makeStyles = () => StyleSheet.create({
   safe: { flex: 1, backgroundColor: C.bg },
-  scroll: { padding: 16, paddingBottom: 48, maxWidth: 700, width: '100%', alignSelf: 'center' },
-  headRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14, gap: 8 },
+  scroll: { paddingTop: 16, paddingHorizontal: PAGE_PAD, paddingBottom: 48, maxWidth: 700, width: '100%', alignSelf: 'center' },
+  headRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, gap: 8 },
   logo: { width: 170, height: 170 / 8.68 },
   headBtns: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   modalBack: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: 20 },
   modalCard: { backgroundColor: C.card, borderRadius: 16, borderWidth: 1, borderColor: C.border, padding: 20, maxHeight: '88%', maxWidth: 560, width: '100%', alignSelf: 'center' },
   themeBtn: { width: 32, height: 30, borderRadius: 8, backgroundColor: C.segBg, alignItems: 'center', justifyContent: 'center' },
   langSeg: { flexDirection: 'row', backgroundColor: C.segBg, borderRadius: 8, padding: 2 },
+  headIcon: { color: C.text, fontSize: 15, lineHeight: 18, fontWeight: '600' },
   langItem: { paddingVertical: 5, paddingHorizontal: 9, borderRadius: 6 },
+  langText: { fontSize: 13, lineHeight: 15.6, fontWeight: '600' },
   h2: { color: C.text, fontSize: 24, fontWeight: '700' },
-  sub: { color: C.dim, fontSize: 14, marginBottom: 14 },
+  sub: { color: C.dim, fontSize: 14, marginTop: 2, marginBottom: 10 },
   card: { backgroundColor: C.card, borderRadius: 14, borderWidth: 1, borderColor: C.border, padding: 14, marginBottom: 14 },
   cardHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
   cardTitle: { color: C.text, fontSize: 17, fontWeight: '600' },
@@ -1744,7 +2089,7 @@ const makeStyles = () => StyleSheet.create({
   axisChipText: { fontSize: 14, fontWeight: '600', fontVariant: ['tabular-nums'] },
   zoomBtn: { width: 40, height: 34, borderRadius: 8, backgroundColor: C.btnBg, alignItems: 'center', justifyContent: 'center' },
   zoomBtnText: { color: C.text, fontSize: 20, fontWeight: '600' },
-  zoomText: { color: C.text, fontSize: 14, minWidth: 34, textAlign: 'center' },
+  zoomText: { color: C.text, fontSize: 14, minWidth: 42, textAlign: 'center' },
   centerBtn: { flex: 1, height: 34, borderRadius: 8, paddingHorizontal: 12, backgroundColor: C.btnBg, justifyContent: 'center', alignItems: 'center' },
   centerBtnOn: { backgroundColor: C.accent },
   freqBox: { flexDirection: 'row', alignItems: 'center', marginLeft: 8, borderWidth: 1.5, borderColor: C.accent, borderRadius: 9, paddingHorizontal: 8, height: 38 },
@@ -1757,6 +2102,10 @@ const makeStyles = () => StyleSheet.create({
   linLogItem: { paddingVertical: 4, paddingHorizontal: 12, borderRadius: 7, alignItems: 'center' },
   segItem: { flex: 1, paddingVertical: 8, borderRadius: 7, alignItems: 'center' },
   segOn: { backgroundColor: C.segOn },
+  // width follows the length of the name, so five names fit on a phone
+  tabText: { fontSize: 12.5, lineHeight: 15, fontWeight: '600' },
+  tabItem: { flexGrow: 1, flexShrink: 1, paddingVertical: 8, paddingHorizontal: 4, borderRadius: 7, alignItems: 'center' },
+  tabDot: { position: 'absolute', top: 4, right: 4, width: 6, height: 6, borderRadius: 3, backgroundColor: C.accent },
   segText: { color: C.dim, fontSize: 14 },
   segTextOn: { color: C.text, fontWeight: '600' },
   segInputItem: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', overflow: 'hidden', paddingVertical: 6.5, borderWidth: 1.5, borderColor: C.accent },

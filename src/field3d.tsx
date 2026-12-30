@@ -1,38 +1,161 @@
 // Vrtljiv 3D prikaz izmeničnega polja: pot konice vektorja v eni periodi, v oseh telefona.
-import React, { useMemo } from 'react';
+// Riše ga grafični procesor (field3dgl); če ta ni na voljo, ostane počasnejša SVG različica.
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AppState, PixelRatio, Platform, View } from 'react-native';
+import type { ExpoWebGLRenderingContext, GLViewProps } from 'expo-gl';
 import Svg, { Line, Path, Text as SvgText } from 'react-native-svg';
 import type { SpaceField } from './analysis';
-import { C, niceMax } from './charts';
-import { hull, rotateToView, seesFront, type V3, type View3 } from './view3d';
+import { C, DARK, LIGHT, niceMax } from './charts';
+import { FieldRenderer, type Scene } from './field3dgl';
+import { HEAT_DARK, HEAT_LIGHT, heatVoxels } from './heat3d';
+import { dashedLoop, hull, PD, PHONE, rotateToView, seesFront, VIEWS, type V3, type View3 } from './view3d';
 
-// telefon (v enotah dolžine osi): polovična širina, višina, debelina
-const PW = 0.31, PH = 0.63, PD = 0.035;
+// če v aplikaciji ni GL modula, uvoz ne sme ustaviti programa
+let GLView: React.ComponentType<GLViewProps> | null = null;
+try {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  GLView = require('expo-gl').GLView;
+} catch { /* ostane SVG */ }
+let glFailed = false;
 
-/** zaobljen pravokotnik v ravnini z */
-function roundRect(cx: number, cy: number, hw: number, hh: number, r: number, z: number): V3[] {
-  const out: V3[] = [];
-  const corners: [number, number, number][] = [[cx + hw - r, cy + hh - r, 0], [cx - hw + r, cy + hh - r, 1], [cx - hw + r, cy - hh + r, 2], [cx + hw - r, cy - hh + r, 3]];
-  for (const [x, y, q] of corners) for (let k = 0; k <= 5; k++) {
-    const a = ((q + k / 5) * Math.PI) / 2;
-    out.push([x + r * Math.cos(a), y + r * Math.sin(a), z]);
-  }
-  return out;
-}
-const FRONT = roundRect(0, 0, PW, PH, 0.09, PD);
-const BACK = roundRect(0, 0, PW, PH, 0.09, -PD);
-const SCREEN = roundRect(0, 0, PW - 0.025, PH - 0.025, 0.07, PD);
-const NOTCH = roundRect(0, PH - 0.075, 0.08, 0.02, 0.0199, PD);
-const CAMERA = roundRect(PW - 0.14, PH - 0.14, 0.1, 0.1, 0.04, -PD);
+const { front: FRONT, back: BACK, screen: SCREEN, notch: NOTCH, camera: CAMERA } = PHONE;
 const AXES: { k: 'x' | 'y' | 'z'; v: V3 }[] = [{ k: 'x', v: [1, 0, 0] }, { k: 'y', v: [0, 1, 0] }, { k: 'z', v: [0, 0, 1] }];
 
-/** vrednost na koncu osi (µT) */
-export const spaceScale = (s: SpaceField) => niceMax(s.peak);
+/**
+ * Vrednost na koncu osi (µT); upošteva tudi posneto ozadje, če je večje od polja. prev: dosedanja
+ * vrednost; zmanjša se šele, ko je polje jasno pod mejo, da merilo ob meji ne utripa.
+ */
+export const spaceScale = (s: SpaceField, bg?: SpaceBg | null, prev?: number) => {
+  const need = Math.max(s.peak, bg?.peak ?? 0), max = niceMax(need);
+  return prev !== undefined && max < prev && need > 0.93 * max ? prev : max;
+};
+/** posneto ozadje: pot konice vektorja v eni periodi (µT) */
+export interface SpaceBg { loop: V3[]; peak: number }
 
-export function Field3DPlot({ space, view, width, height }: { space: SpaceField; view: View3; width: number; height: number }) {
-  const max = spaceScale(space);
+/** največ `n` enakomerno izbranih točk */
+const thin = <T,>(a: T[], n: number): T[] => { const k = Math.max(1, Math.ceil(a.length / n)); return k === 1 ? a : a.filter((_, i) => i % k === 0); };
+const scaled = (a: V3[], max: number) => a.map((p): V3 => [p[0] / max, p[1] / max, p[2] / max]);
+
+interface Field3DProps {
+  space: SpaceField;
+  /** vrednost na koncu osi, µT */
+  max: number;
+  bg?: SpaceBg | null;
+  heat: boolean;
+  dark: boolean;
+  /** trenutni pogled; ob spremembi pokliči redrawRef.current() */
+  viewRef: { current: View3 };
+  redrawRef: { current: () => void };
+  width: number;
+  height: number;
+  /** GL ni na voljo: heatmapa ni */
+  onNoGL: () => void;
+}
+
+/** 3D prikaz: pogled se spreminja mimo Reacta, zato vrtenje ne izriše ničesar drugega. */
+export function Field3D(p: Field3DProps) {
+  const [svg, setSvg] = useState(glFailed || !GLView);
+  const { onNoGL } = p;
+  useEffect(() => { if (svg) onNoGL(); }, [svg, onNoGL]);
+  if (svg) return <Field3DSvg {...p} />;
+  const fail = () => { glFailed = true; setSvg(true); };
+  return <Catch onError={fail}><Field3DGL {...p} onFail={fail} /></Catch>;
+}
+
+class Catch extends React.Component<{ onError: () => void; children: React.ReactNode }, { bad: boolean }> {
+  state = { bad: false };
+  static getDerivedStateFromError() { return { bad: true }; }
+  componentDidCatch() { this.props.onError(); }
+  render() { return this.state.bad ? null : this.props.children; }
+}
+
+function Field3DGL({ space, max, bg, heat, dark, viewRef, redrawRef, width, height, onFail }: Field3DProps & { onFail: () => void }) {
+  const gl = useRef<ExpoWebGLRenderingContext | null>(null);
+  const renderer = useRef<FieldRenderer | null>(null);
+  const latest = useRef<Scene | null>(null);
+  const size = useRef({ width, height });
+  const frame = useRef(0);
+  const scene = useMemo((): Scene => ({
+    palette: dark ? DARK : LIGHT,
+    loop: scaled(space.loop, max),
+    dots: scaled(thin(space.points, 400), max),
+    axis: space.axis,
+    bg: bg ? scaled(bg.loop, max) : null,
+    heat: heat ? heatVoxels(thin(space.points, 1500), max) : null,
+    heatRamp: dark ? HEAT_DARK : HEAT_LIGHT,
+  }), [space, bg, heat, dark, max]);
+
+  const drawNow = () => {
+    frame.current = 0;
+    const r = renderer.current, g = gl.current;
+    if (!r || !g) return;
+    const { width: w, height: h } = size.current;
+    // na telefonu je drawingBufferWidth velikost ob nastanku, zato računamo iz velikosti pogleda
+    const web = Platform.OS === 'web', k = PixelRatio.get();
+    try {
+      r.draw(viewRef.current, w, h, web ? g.drawingBufferWidth : Math.round(w * k), web ? g.drawingBufferHeight : Math.round(h * k));
+    } catch { onFail(); }
+  };
+  // več premikov prsta v eni sličici = en izris
+  const request = () => { if (!frame.current) frame.current = requestAnimationFrame(drawNow); };
+  const create = (g: ExpoWebGLRenderingContext) => {
+    try {
+      gl.current = g;
+      renderer.current = new FieldRenderer(g);
+      if (latest.current) renderer.current.setScene(latest.current);
+      request();
+    } catch (e) {
+      console.warn(String(e));
+      onFail();
+    }
+  };
+
+  useEffect(() => {
+    latest.current = scene;
+    size.current = { width, height };
+    try { renderer.current?.setScene(scene); } catch { onFail(); }
+    request();
+    // po spremembi velikosti telefon medpomnilnike zamenja z zamikom
+    const id = setTimeout(request, 120);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scene, width, height]);
+  useEffect(() => {
+    redrawRef.current = request;
+    const wait = setTimeout(() => { if (!renderer.current) onFail(); }, 5000);
+    // po vrnitvi v aplikacijo je slika lahko prazna, dokler je ne narišemo znova
+    const app = AppState.addEventListener('change', (s) => { if (s === 'active') request(); });
+    return () => {
+      clearTimeout(wait);
+      app.remove();
+      if (frame.current) cancelAnimationFrame(frame.current);
+      renderer.current = null;
+      gl.current = null;
+      redrawRef.current = () => {};
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const GL = GLView!;
+  return <GL style={{ width, height }} msaaSamples={4} onContextCreate={create} />;
+}
+
+function Field3DSvg({ space, max, bg, viewRef, redrawRef, width, height }: Field3DProps) {
+  const [view, setView] = useState<View3>(VIEWS.iso);
+  useEffect(() => {
+    let id = 0;
+    redrawRef.current = () => { if (!id) id = requestAnimationFrame(() => { id = 0; setView(viewRef.current); }); };
+    redrawRef.current();
+    return () => { if (id) cancelAnimationFrame(id); redrawRef.current = () => {}; };
+  }, [redrawRef, viewRef]);
+  return <View style={{ width, height }}><Field3DPlot space={space} max={max} bg={bg} view={view} width={width} height={height} /></View>;
+}
+
+export function Field3DPlot({ space, max, bg, view, width, height }: { space: SpaceField; max: number; bg?: SpaceBg | null; view: View3; width: number; height: number }) {
   // polje v enotah dolžine osi (neodvisno od pogleda)
-  const loop = useMemo(() => space.loop.map((p): V3 => [p[0] / max, p[1] / max, p[2] / max]), [space, max]);
-  const dots = useMemo(() => space.points.map((p): V3 => [p[0] / max, p[1] / max, p[2] / max]), [space, max]);
+  const loop = useMemo(() => scaled(space.loop, max), [space, max]);
+  const dots = useMemo(() => scaled(thin(space.points, 250), max), [space, max]);
+  const bgDash = useMemo(() => (bg ? dashedLoop(scaled(bg.loop, max)) : []), [bg, max]);
 
   const R = Math.min(width, height) / 2 / 1.3;
   const front = seesFront(view);
@@ -106,6 +229,7 @@ export function Field3DPlot({ space, view, width, height }: { space: SpaceField;
       <Path d={dNear} stroke={C.accentText} strokeWidth={2.8} strokeLinejoin="round" fill="none" />
       {arrow(lo)}
       {arrow(hi)}
+      {bgDash.length > 0 && <Path d={bgDash.map(([a, b]) => `M${xy(P(a))}L${xy(P(b))}`).join('')} stroke={C.text} strokeWidth={2} fill="none" />}
     </Svg>
   );
 }

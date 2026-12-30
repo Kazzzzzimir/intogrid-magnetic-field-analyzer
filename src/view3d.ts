@@ -48,3 +48,63 @@ export function hull(pts: [number, number][]): [number, number][] {
   };
   return [...half(s), ...half(s.reverse())];
 }
+
+// --- telefon (v enotah dolžine osi): polovična širina, višina, debelina
+export const PW = 0.31, PH = 0.63, PD = 0.035;
+
+/** zaobljen pravokotnik v ravnini z (nasprotno urnemu kazalcu, gledano s +z) */
+export function roundRect(cx: number, cy: number, hw: number, hh: number, r: number, z: number): V3[] {
+  const out: V3[] = [];
+  const corners: [number, number, number][] = [[cx + hw - r, cy + hh - r, 0], [cx - hw + r, cy + hh - r, 1], [cx - hw + r, cy - hh + r, 2], [cx + hw - r, cy - hh + r, 3]];
+  for (const [x, y, q] of corners) for (let k = 0; k <= 5; k++) {
+    const a = ((q + k / 5) * Math.PI) / 2;
+    out.push([x + r * Math.cos(a), y + r * Math.sin(a), z]);
+  }
+  return out;
+}
+export const PHONE = {
+  front: roundRect(0, 0, PW, PH, 0.09, PD),
+  back: roundRect(0, 0, PW, PH, 0.09, -PD),
+  screen: roundRect(0, 0, PW - 0.025, PH - 0.025, 0.07, PD),
+  notch: roundRect(0, PH - 0.075, 0.08, 0.02, 0.0199, PD),
+  camera: roundRect(PW - 0.14, PH - 0.14, 0.1, 0.1, 0.04, -PD),
+};
+
+/**
+ * Odseki črtkane sklenjene krivulje: črtice so enako dolge ne glede na pogled, majhna krivulja jih ima manj. Prva črtica je na sredini najbolj oddaljene točke, zato se pri polju po premici
+ * črtice poti tja in nazaj prekrijejo in črta ostane črtkana.
+ */
+export function dashedLoop(src: V3[], period = 0.13, steps = 4): [V3, V3][] {
+  const n = src.length;
+  if (n < 2) return [];
+  let far = 0;
+  for (let i = 1; i < n; i++) if (Math.hypot(...src[i]) > Math.hypot(...src[far])) far = i;
+  const loop = [...src.slice(far), ...src.slice(0, far)];
+  const cum = [0];
+  for (let i = 0; i < n; i++) {
+    const a = loop[i], b = loop[(i + 1) % n];
+    cum.push(cum[i] + Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]));
+  }
+  const L = cum[n];
+  if (!(L > 0)) return [];
+  const dashes = Math.max(6, Math.min(48, Math.round(L / period)));
+  let j = 0;
+  const at = (x: number): V3 => {
+    const s = x < 0 ? x + L : x;
+    if (cum[j] > s) j = 0;
+    while (j < n - 1 && cum[j + 1] < s) j++;
+    const a = loop[j], b = loop[(j + 1) % n], d = cum[j + 1] - cum[j];
+    const u = d > 0 ? Math.min(1, Math.max(0, (s - cum[j]) / d)) : 0;
+    return [a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2])];
+  };
+  const out: [V3, V3][] = [];
+  for (let k = 0; k < dashes; k++) {
+    let prev = at(((k - 0.3) / dashes) * L);
+    for (let q = 1; q <= steps; q++) {
+      const p = at(((k - 0.3 + (0.6 * q) / steps) / dashes) * L);
+      out.push([prev, p]);
+      prev = p;
+    }
+  }
+  return out;
+}

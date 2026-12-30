@@ -113,9 +113,12 @@ const axisLabel = (v: number, span: number, comma: boolean) => {
  * show: katere osi so prikazane; zoom: povečava navpične skale;
  * offset: če je podan, je graf relativen na to vrednost (relativna ničla na sredini).
  */
+/** nihanje ozadja okrog trenutne ravni signala na osi a */
+interface Band { a: LiveAxis; mid: number; half: number }
 /** Trenutni obseg vertikalne osi grafa senzorja (enako kot ga izbere graf). */
 export function liveScale(
   samples: Sample[], auto: number[] | undefined, show: Record<LiveAxis, boolean>, zoom: number, offset: number | null,
+  bands: Band[] = [],
 ): { lo: number; hi: number } | null {
   const axes = LIVE_AXES.filter((a) => show[a] && (a !== 'a' || (auto && auto.length === samples.length)));
   if (samples.length < 2 || !axes.length) return null;
@@ -123,6 +126,7 @@ export function liveScale(
   const off = offset ?? 0;
   let lo = Infinity, hi = -Infinity;
   for (const a of axes) for (let i = 0; i < samples.length; i++) { const v = val(a, i) - off; if (v < lo) lo = v; if (v > hi) hi = v; }
+  for (const b of bands) { lo = Math.min(lo, b.mid - b.half); hi = Math.max(hi, b.mid + b.half); }
   // središče: relativna ničla ali sredina podatkov
   const mid = offset != null ? 0 : (lo + hi) / 2;
   let half = offset != null ? Math.max(Math.abs(lo), Math.abs(hi)) : (hi - lo) / 2;
@@ -131,8 +135,10 @@ export function liveScale(
 }
 
 export function LivePlot({
-  samples, auto, width, height, show = { a: false, x: true, y: true, z: true }, zoom = 1, offset = null, decimalComma = true, fixed,
+  samples, auto, width, height, show = { a: false, x: true, y: true, z: true }, zoom = 1, offset = null, decimalComma = true, fixed, bg,
 }: {
+  /** posneto ozadje: amplituda nihanja na posamezni osi (µT); nariše se kot par črtkanih črt */
+  bg?: Record<LiveAxis, number> | null;
   /** zaklenjen obseg vertikalne osi */
   fixed?: { lo: number; hi: number } | null;
   samples: Sample[];
@@ -146,7 +152,12 @@ export function LivePlot({
 }) {
   const axes = LIVE_AXES.filter((a) => show[a] && (a !== 'a' || (auto && auto.length === samples.length)));
   const val = (a: LiveAxis, i: number) => (a === 'a' ? auto![i] : samples[i][a]);
-  const sc = fixed ?? liveScale(samples, auto, show, zoom, offset);
+  const bands: Band[] = bg && samples.length ? axes.map((a) => {
+    let sum = 0;
+    for (let i = 0; i < samples.length; i++) sum += val(a, i);
+    return { a, mid: sum / samples.length - (offset ?? 0), half: bg[a] };
+  }) : [];
+  const sc = fixed ?? liveScale(samples, auto, show, zoom, offset, bands);
   if (samples.length < 2 || !axes.length || !sc) {
     return (
       <Svg width={width} height={height}>
@@ -222,6 +233,12 @@ export function LivePlot({
       {axes.map((a) => (
         <Path key={a} d={pathFor(a)} stroke={liveColor(a)} strokeWidth={a === 'a' ? 1.6 : 1.2} fill="none" />
       ))}
+      {bands.map((b) => [-1, 1].map((q) => {
+        const v = b.mid + q * b.half;
+        return v > lo && v < hi
+          ? <Line key={`b${b.a}${q}`} x1={L} x2={R} y1={Y(v)} y2={Y(v)} stroke={C.text} strokeWidth={1.3} strokeDasharray="5,4" />
+          : null;
+      }))}
     </Svg>
   );
 }
@@ -269,7 +286,7 @@ export function WaveformPlot({
 }: {
   /** tekoči izris: najnovejši vzorci (age 0 = najnovejši, 1 = najstarejši) */
   stream?: { phase: number; value: number; age: number }[];
-  series: { waveform: number[]; color: string; width?: number }[];
+  series: { waveform: number[]; color: string; width?: number; dash?: string }[];
   points?: { phase: number; value: number }[];
   width: number;
   height: number;
@@ -341,7 +358,7 @@ export function WaveformPlot({
         const n = s.waveform.length;
         const xs = [...s.waveform.map((_, i) => X(i / n)), X(1)];
         const ys = [...s.waveform.map((v) => Y(v)), Y(s.waveform[0])];
-        return <Path key={k} d={pathOf(xs, ys)} stroke={s.color} strokeWidth={s.width ?? 2} fill="none" />;
+        return <Path key={k} d={pathOf(xs, ys)} stroke={s.color} strokeWidth={s.width ?? 2} strokeDasharray={s.dash} fill="none" />;
       })}
       {stream?.map((p, i) => (
         <Circle key={`s${i}`} cx={X(p.phase)} cy={Y(p.value)} r={p.age < 0.1 ? 3.2 : 2.2} fill={p.age < 0.1 ? C.text : C.accentText} opacity={1 - 0.85 * p.age} />
@@ -365,13 +382,13 @@ function hatchLines(x0: number, y0: number, w: number, h: number, gap = 3.2): nu
   return out;
 }
 
-/** Stolpci harmonikov 2..H v % osnovnega. */
-export function HarmonicBars({ harmonics, width, height, count, scale = 'lin', decimalComma = true }: { harmonics: Harmonic[]; width: number; height: number; count?: number; scale?: YScale; decimalComma?: boolean }) {
+/** Stolpci harmonikov 2..H v % osnovnega. bg: ozadje istega harmonika (v % osnovnega harmonika meritve). */
+export function HarmonicBars({ harmonics, width, height, count, scale = 'lin', decimalComma = true, bg }: { harmonics: Harmonic[]; width: number; height: number; count?: number; scale?: YScale; decimalComma?: boolean; bg?: Map<number, number> }) {
   // os X ima vedno mesta za harmonike 2..count, tudi če jih je izračunanih manj
   const top = count ?? Math.max(2, ...harmonics.map((h) => h.n));
   const hs = harmonics.filter((h) => h.n >= 2 && h.n <= top);
   if (!hs.length) return null;
-  const pmax = Math.max(...hs.map((h) => h.pct), 0.1);
+  const pmax = Math.max(...hs.map((h) => Math.max(h.pct, bg?.get(h.n) ?? 0)), 0.1);
   const sc = scaleOf(pmax, scale, 3, niceMax(Math.max(5, pmax) * 1.05));
   const L = 40, B = 18;
   const W = width - L - 4, H = height - B - 6;
@@ -405,6 +422,17 @@ export function HarmonicBars({ harmonics, width, height, count, scale = 'lin', d
           </G>
         );
       })}
+      {bg && hs.map((h) => {
+        const v = bg.get(h.n);
+        if (!v) return null;
+        const x = L + (h.n - 2) * bw;
+        return (
+          <G key={`b${h.n}`}>
+            <Line x1={x} x2={x + bw} y1={Y(v)} y2={Y(v)} stroke={C.card} strokeWidth={4} />
+            <Line x1={x} x2={x + bw} y1={Y(v)} y2={Y(v)} stroke={C.text} strokeWidth={1.8} />
+          </G>
+        );
+      })}
     </Svg>
   );
 }
@@ -412,14 +440,14 @@ export function HarmonicBars({ harmonics, width, height, count, scale = 'lin', d
 export type TrendPoint = { t: number; thd: number; rms: number };
 
 /** Trend sprotne meritve: RMS (levo, rumeno) in THD (desno, modro). */
-export function TrendPlot({ data, width, height, decimalComma = true, scale = 'lin' }: { data: TrendPoint[]; width: number; height: number; decimalComma?: boolean; scale?: YScale }) {
+export function TrendPlot({ data, width, height, decimalComma = true, scale = 'lin', bgRms }: { data: TrendPoint[]; width: number; height: number; decimalComma?: boolean; scale?: YScale; /** raven posnetega ozadja (µT RMS) */ bgRms?: number }) {
   if (data.length < 2) return <Svg width={width} height={height} />;
   const L = 34, R = 40, T = 6, B = 16;
   const W = width - L - R, H = height - T - B;
   const t1 = data[data.length - 1].t;
   const t0 = Math.min(data[0].t, t1 - 10);
   const thdMaxV = Math.max(...data.map((d) => d.thd), 0.1);
-  const rmsMaxV = Math.max(...data.map((d) => d.rms), 0.01);
+  const rmsMaxV = Math.max(...data.map((d) => d.rms), bgRms ?? 0, 0.01);
   const scT = scaleOf(thdMaxV, scale, 3, niceMax(Math.max(5, thdMaxV) * 1.1));
   const scR = scaleOf(rmsMaxV, scale, 3, niceMax(Math.max(1, rmsMaxV) * 1.1));
   const X = (tt: number) => L + ((tt - t0) / (t1 - t0)) * W;
@@ -443,6 +471,103 @@ export function TrendPlot({ data, width, height, decimalComma = true, scale = 'l
       ))}
       <Path d={pathOf(data.map((d) => X(d.t)), data.map((d) => Yt(d.thd)))} stroke={C.z} strokeWidth={1.6} fill="none" />
       <Path d={pathOf(data.map((d) => X(d.t)), data.map((d) => Yr(d.rms)))} stroke={C.accentText} strokeWidth={2} fill="none" />
+      {bgRms != null && <Line x1={L} x2={L + W} y1={Yr(bgRms)} y2={Yr(bgRms)} stroke={C.text} strokeWidth={1.3} strokeDasharray="5,4" />}
+    </Svg>
+  );
+}
+
+/** one moment on the railway graph: currents in amperes (signed, positive = to the left) */
+export interface RailPlotPoint { t: number; wire: number; rail: number; gap?: boolean }
+
+/**
+ * Direct currents beside a railway: contact wire and rails on one ampere axis with zero in the middle.
+ * bands: times when a train was beside the phone (the values there are not currents);
+ * minHalf: smallest half range, so that sensor drift does not look like a current.
+ */
+export function RailPlot({ data, end, bands, seconds, minHalf, width, height, decimalComma = true }: {
+  /** end: time of the newest sample (the line may stop earlier) */
+  data: RailPlotPoint[]; end: number; bands: [number, number][]; seconds: number; minHalf: number; width: number; height: number; decimalComma?: boolean;
+}) {
+  if (data.length < 2) {
+    return <Svg width={width} height={height}><Rect x={0} y={0} width={width} height={height} fill="none" stroke={C.grid} /></Svg>;
+  }
+  const L = 44, R = width - 4, top = 4, bot = height - 16;
+  const t1 = Math.max(end, data[data.length - 1].t);
+  const span = Math.min(seconds, Math.max(30, t1 - data[0].t));
+  const t0 = t1 - span;
+  const pts = data.filter((p) => p.t >= t0);
+  let m = minHalf;
+  for (const p of pts) m = Math.max(m, Math.abs(p.wire), Math.abs(p.rail));
+  const max = niceMax(m * 1.05);
+  const X = (t: number) => L + ((t - t0) / span) * (R - L);
+  const Y = (v: number) => top + ((max - v) / (2 * max)) * (bot - top);
+  // many points per pixel column: draw only the smallest and the largest value of the column
+  const cols = Math.max(1, Math.round(R - L));
+  const pathFor = (k: 'wire' | 'rail') => {
+    let d = '', pen = 'M';
+    const add = (p: RailPlotPoint) => { d += `${pen}${X(p.t).toFixed(1)},${Y(p[k]).toFixed(1)}`; pen = 'L'; };
+    for (let i = 0; i < pts.length;) {
+      if (pts[i].gap) pen = 'M';
+      const c = Math.floor(((pts[i].t - t0) / span) * cols);
+      let lo = i, hi = i, j = i + 1;
+      for (; j < pts.length && !pts[j].gap && Math.floor(((pts[j].t - t0) / span) * cols) === c; j++) {
+        if (pts[j][k] < pts[lo][k]) lo = j;
+        if (pts[j][k] > pts[hi][k]) hi = j;
+      }
+      add(pts[Math.min(lo, hi)]);
+      if (lo !== hi) add(pts[Math.max(lo, hi)]);
+      i = j;
+    }
+    return d;
+  };
+  const step = [10, 30, 60, 120, 300].find((s) => span / s <= 4) ?? 300;
+  const ticks: number[] = [];
+  for (let k = 0; k * step <= span + 1e-6; k++) ticks.push(k * step);
+  return (
+    <Svg width={width} height={height}>
+      {bands.filter(([a, b]) => b > t0 && a < t1).map(([a, b]) => (
+        <Rect key={a} x={X(Math.max(a, t0))} y={top} width={Math.max(2, X(Math.min(b, t1)) - X(Math.max(a, t0)))} height={bot - top} fill={C.dim} fillOpacity={0.25} />
+      ))}
+      {[max, max / 2, 0, -max / 2, -max].map((v, i) => (
+        <G key={i}>
+          <Line x1={L} x2={width} y1={Y(v)} y2={Y(v)} stroke={v === 0 ? C.dim : C.grid} strokeWidth={1} />
+          {i % 2 === 0 && <SvgText x={L - 4} y={Y(v) + 4} fill={C.dim} fontSize={10} textAnchor="end">{tickLabel(Math.abs(v), decimalComma)}</SvgText>}
+        </G>
+      ))}
+      <SvgText x={L + 4} y={top + 11} fill={C.dim} fontSize={10}>←</SvgText>
+      <SvgText x={L + 4} y={bot - 4} fill={C.dim} fontSize={10}>→</SvgText>
+      {ticks.map((k) => (
+        <G key={`t${k}`}>
+          {k > 0 && <Line x1={X(t1 - k)} x2={X(t1 - k)} y1={top} y2={bot} stroke={C.grid} strokeWidth={1} />}
+          {X(t1 - k) > L + 16 && (
+            <SvgText x={X(t1 - k)} y={height - 3} fill={C.dim} fontSize={9} textAnchor={k === 0 ? 'end' : 'middle'}>
+              {k === 0 ? '0 s' : step >= 60 ? `−${k / 60} min` : `−${k} s`}
+            </SvgText>
+          )}
+        </G>
+      ))}
+      <SvgText x={L - 4} y={height - 3} fill={C.dim} fontSize={9} textAnchor="end">[A]</SvgText>
+      <Path d={pathFor('rail')} stroke={C.z} strokeWidth={1.6} fill="none" />
+      <Path d={pathFor('wire')} stroke={C.accentText} strokeWidth={2} fill="none" />
+    </Svg>
+  );
+}
+
+/** Top view of how the phone lies beside the track: right edge towards the rails. */
+export function RailPlacement({ width, phone, track, distance }: { width: number; phone: string; track: string; distance: string }) {
+  const h = 118, px = Math.round(width * 0.2), tx = Math.round(width * 0.74), g = 17;
+  return (
+    <Svg width={width} height={h}>
+      {Array.from({ length: 8 }, (_, i) => <Line key={i} x1={tx - g - 9} x2={tx + g + 9} y1={6 + i * 14} y2={6 + i * 14} stroke={C.faded} strokeWidth={4} />)}
+      {[-g, g].map((q) => <Line key={q} x1={tx + q} x2={tx + q} y1={0} y2={104} stroke={C.text} strokeWidth={2.5} />)}
+      <Rect x={px - 17} y={18} width={34} height={68} rx={6} fill={C.segBg} stroke={C.dim} strokeWidth={1.5} />
+      <Line x1={px - 5} x2={px + 5} y1={24} y2={24} stroke={C.dim} strokeWidth={2} />
+      <Line x1={px + 17} x2={px + 17} y1={24} y2={80} stroke={C.accentText} strokeWidth={4} />
+      <Line x1={px + 24} x2={tx} y1={52} y2={52} stroke={C.accentText} strokeWidth={1.5} strokeDasharray="5,4" />
+      <Path d={`M${tx - 7},47L${tx},52L${tx - 7},57`} stroke={C.accentText} strokeWidth={1.5} fill="none" />
+      <SvgText x={(px + 24 + tx - g - 9) / 2} y={45} fill={C.accentText} fontSize={11} textAnchor="middle">{distance}</SvgText>
+      <SvgText x={px} y={h - 4} fill={C.dim} fontSize={11} textAnchor="middle">{phone}</SvgText>
+      <SvgText x={tx} y={h - 2} fill={C.dim} fontSize={11} textAnchor="middle">{track}</SvgText>
     </Svg>
   );
 }
