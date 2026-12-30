@@ -17,9 +17,11 @@ import { Field3D, spaceScale, type SpaceBg } from './src/field3d';
 import { heatColor, HEAT_DARK, HEAT_LIGHT } from './src/heat3d';
 import { backgroundCov, backgroundField, backgroundIn, covRms, type Cov } from './src/background';
 import { quickSpace, QuickTracker } from './src/quickfield';
-import { railCurrents, RailRecorder, railResolution, type RailPass, type RailPoint, type Vec } from './src/railway';
+import { railCurrents, RailRecorder, railResolution, type RailPass, type RailPoint, type RailZero, type Vec } from './src/railway';
+import { acResolution, acView, RAIL_FREQS, type RailSystem } from './src/railwayac';
+import { conductors, LINE_PRESETS, lineField, lineFrequencyField, type LineGeometry, type LineLayout, type LinePreset } from './src/threephase';
 import { dragView, VIEWS, type View3, type ViewName } from './src/view3d';
-import { type YScale, applyPalette, C, DARK, HarmonicBars, LIGHT, SpectrumPlot, TrendPlot, waveformRange, type TrendPoint, LIVE_AXES, LivePlot, liveColor, RailPlacement, RailPlot, type RailPlotPoint, WaveformPlot, type LiveAxis } from './src/charts';
+import { type YScale, applyPalette, C, DARK, HarmonicBars, LIGHT, SpectrumPlot, TrendPlot, waveformRange, type TrendPoint, LIVE_AXES, LivePlot, liveColor, LineSketch, RailPlacement, RailPlacementIcon, RailPlot, type RailPlotPoint, WaveformPlot, type LiveAxis } from './src/charts';
 import { I18nContext, makeI18n, useI18n, type Lang } from './src/i18n';
 
 type FreqMode = 'auto' | 50 | 60 | 'vfd' | 'p';
@@ -67,13 +69,15 @@ const SCALE_KEY = 'yScale.v1';
 const STREAM_KEY = 'streamDots.v2';
 const ROTCOMP_KEY = 'rotComp';
 const RAIL_KEY = 'railGeometry.v1';
+const RAIL_SYSTEM_KEY = 'railSystem.v1';
+const LINE_KEY = 'lineGeometry.v1';
 const TAB_KEY = 'tab.v1';
 /** side margin of the page; the whole top part has the same sizes as in Vibration analyzer (style.css) */
 const PAGE_PAD = 12;
-/** tabs of the main screen: measurement, field and current, 3D field, spectrum, railway current */
-const TABS = ['measure', 'field', 'space', 'spec', 'rail'] as const;
+/** tabs of the main screen: measurement, field and current, 3D field with spectrum, railway current, three-phase line */
+const TABS = ['measure', 'field', 'space', 'rail', 'lines'] as const;
 type Tab = (typeof TABS)[number];
-const TAB_LABEL = { measure: 'tabMeasure', field: 'tabField', space: 'tabSpace', spec: 'tabSpec', rail: 'tabRail' } as const;
+const TAB_LABEL = { measure: 'tabMeasure', field: 'tabField', space: 'tabSpace', rail: 'tabRail', lines: 'tabLines' } as const;
 /** senzor gibanja: interval (ms); ~30 Hz zadošča za gibe roke in malo obremeni telefon */
 const MOTION_MS = 33;
 /** gibanje v časovnem oknu vzorcev (z malo roba) */
@@ -108,7 +112,7 @@ function LinLog({ value, onChange, label }: { value: YScale; onChange: (v: YScal
 const THEME_KEY = 'theme';
 const APP_VERSION = '1.0.0';
 // oznaka objave (EAS Update): po vsaki objavi se poveča, da se na telefonu vidi, ali je naložena zadnja
-const BUILD = 'b76';
+const BUILD = 'b80';
 const ICNIRP_URL = 'https://www.icnirp.org/cms/upload/publications/ICNIRPLFgdl.pdf';
 const ALIAS_URL = 'https://en.wikipedia.org/wiki/Aliasing';
 const EU_URL = 'https://eur-lex.europa.eu/eli/dir/2013/35/oj';
@@ -317,16 +321,24 @@ const LiveSpace = React.memo(function LiveSpace({ active, source, nominal, known
 
 /** history shown on the railway graph (minutes) */
 const RAIL_WINDOWS = [2, 5, 15];
-/** a phone tilted by more than this (degrees) mixes the two field directions noticeably */
-const RAIL_TILT = 5;
-interface RailView { points: RailPoint[]; passes: RailPass[]; invalid: [number, number][]; zero: Vec | null; now: Vec | null; passing: boolean; moved: boolean; tilt: number | null }
+/** a train beside the phone for longer than this (s) may also be a phone with the wrong edge towards the track */
+const RAIL_LONG = 60;
+interface RailView {
+  points: RailPoint[]; passes: RailPass[]; invalid: [number, number][]; zero: RailZero | null; now: Vec | null;
+  passing: boolean; passingFor: number; moved: boolean; waiting: boolean; turned: boolean; position: { tilt: number; yaw: number | null } | null;
+  system: RailSystem | null; /** clock time minus sensor time (s) */ wallShift: number;
+}
 
 /** recorder of the railway current; it stays here after Stop, so the graph can still be read */
 interface Rail { rec: RailRecorder; on: boolean }
-const railView = (rec: RailRecorder, tilt: number | null): RailView => ({
+const railView = (rec: RailRecorder): RailView => ({
   points: rec.points.slice(), passes: rec.passes.map((p) => ({ ...p })), invalid: rec.invalid.map(([a, b]) => [a, b]),
-  zero: rec.zero, now: rec.now(), passing: rec.passing, moved: rec.moved, tilt,
+  zero: rec.zero, now: rec.now(), passing: rec.passing, passingFor: rec.passingFor, moved: rec.moved, waiting: rec.waiting, turned: rec.turned, position: rec.position(),
+  system: rec.finder.system(), wallShift: rec.wallShift,
 });
+/** choice of the current in the contact wire: found automatically, or set by hand */
+const RAIL_MODES = ['auto', 'dc', '16.7', '50', '60'] as const;
+type RailMode = (typeof RAIL_MODES)[number];
 let lastRailWin = 5;
 
 /** big − / + buttons around a value */
@@ -345,15 +357,15 @@ function Stepper({ label, value, onMinus, onPlus }: { label: string; value: stri
 }
 
 /**
- * Direct current beside a railway line. The recorder gets every sample from the sensor listener in the
+ * Current beside a railway line, direct or alternating. The recorder gets every sample from the sensor listener in the
  * main screen; the card reads it twice a second and keeps that state here, so only the card redraws.
  */
-const RailCard = React.memo(function RailCard({ rail, onStart, onStop, getTilt, width }: {
-  rail: Rail | null; onStart: () => void; onStop: () => void; getTilt: () => number | null; width: number; theme: Theme;
+const RailCard = React.memo(function RailCard({ rail, onStart, onStop, width }: {
+  rail: Rail | null; onStart: () => void; onStop: () => void; width: number; theme: Theme;
 }) {
   const { t, fmt, lang } = useI18n();
   const rec = rail?.on ? rail.rec : null;
-  const [view, setView] = useState<RailView | null>(() => rail && railView(rail.rec, getTilt()));
+  const [view, setView] = useState<RailView | null>(() => rail && railView(rail.rec));
   const [win, setWin] = useState(lastRailWin);
   const [geom, setGeom] = useState({ distance: 10, height: 0 });
   useEffect(() => {
@@ -363,71 +375,106 @@ const RailCard = React.memo(function RailCard({ rail, onStart, onStop, getTilt, 
     }).catch(() => {});
   }, []);
   const change = (g: { distance: number; height: number }) => { setGeom(g); AsyncStorage.setItem(RAIL_KEY, JSON.stringify(g)).catch(() => {}); };
+  const [mode, setMode] = useState<RailMode>('auto');
+  useEffect(() => { AsyncStorage.getItem(RAIL_SYSTEM_KEY).then((v) => { const m = RAIL_MODES.find((q) => q === v); if (m) setMode(m); }).catch(() => {}); }, []);
+  const changeMode = (m: RailMode) => { setMode(m); AsyncStorage.setItem(RAIL_SYSTEM_KEY, m).catch(() => {}); };
   useEffect(() => {
     if (!rec) return;
-    const id = setInterval(() => setView(railView(rec, getTilt())), 500);
+    const id = setInterval(() => setView(railView(rec)), 500);
     return () => clearInterval(id);
-  }, [rec, getTilt]);
-  const start = () => { setView(null); onStart(); };
+  }, [rec]);
+  // drawing of how to place the phone: shown before the first start, later on request
+  const [help, setHelp] = useState(false);
+  const start = () => { setView(null); setHelp(false); onStart(); };
   const zero = view?.zero ?? null;
+  // everything is recorded all the time, so the choice also applies to what was already measured
+  const system: RailSystem | null = mode === 'auto' ? view?.system ?? null : mode === 'dc' ? 'dc' : (RAIL_FREQS.indexOf(Number(mode) as (typeof RAIL_FREQS)[number]) as 0 | 1 | 2);
+  const fi = system === 'dc' ? null : system;
+  const ac = useMemo(() => (view && fi !== null ? acView(view.points, fi, geom) : null), [view, fi, geom]);
   const plot = useMemo(() => {
+    if (ac) return ac.points;
     const out: RailPlotPoint[] = [];
     let prev: RailPoint | null = null;
     for (const p of view?.points ?? []) {
-      if (!p.zero || view!.invalid.some(([a, b]) => p.t >= a && p.t <= b)) { prev = null; continue; }
-      out.push({ t: p.t, gap: p.gap || prev?.zero !== p.zero, ...railCurrents(p, p.zero, geom) });
+      if (!p.zero) { prev = null; continue; }
+      out.push({ t: p.t, gap: p.gap || prev?.zero !== p.zero, faint: view!.invalid.some(([a, b]) => p.t >= a && p.t <= b), ...railCurrents(p, p.zero, geom) });
       prev = p;
     }
     return out;
-  }, [view, geom]);
-  const res = railResolution(geom);
-  const step = res <= 50 ? 10 : res <= 200 ? 50 : 100;
+  }, [view, geom, ac]);
+  const res = fi !== null ? acResolution(geom) : railResolution(geom);
+  const step = fi !== null ? (res <= 5 ? 1 : res <= 20 ? 5 : 10) : res <= 50 ? 10 : res <= 200 ? 50 : 100;
   const amps = (v: number, arrow = true) => {
+    if (fi !== null) return v < res ? `< ${res}` : String(Math.round(v / step) * step);
     const a = Math.round(Math.abs(v) / step) * step;
     return a === 0 || !arrow ? String(a) : v > 0 ? `← ${a}` : `${a} →`;
   };
-  const now = zero && view?.now ? railCurrents(view.now, zero, geom) : null;
-  const note = !rec ? null : !zero ? t('railWait') : view?.moved ? t('railMoved') : view?.passing ? t('railPassing')
-    : view?.tilt != null && view.tilt > RAIL_TILT ? t('railTilt', { a: fmt(view.tilt, 0) }) : null;
+  const lastAc = ac?.points[ac.points.length - 1];
+  const now = ac ? (lastAc && !lastAc.faint && !ac.turned ? lastAc : null) : zero && view?.now && !view.moved && !view.turned ? railCurrents(view.now, zero, geom) : null;
+  const passing = ac ? ac.passingFor !== null : !!view?.passing;
+  const note = !rec ? null : ac ? (!lastAc || lastAc.faint ? t('railWaitAc') : ac.turned ? t('railTurnedAc') : passing ? t(ac.passingFor! > RAIL_LONG ? 'railLong' : 'railPassing') : null)
+    : !view || view.waiting ? t('railWait') : view.moved ? t('railMoved') : view.turned ? t('railTurned')
+    : view.passing ? t(view.passingFor > RAIL_LONG ? 'railLong' : 'railPassing') : null;
+  // what was corrected because of the way the phone lies
+  const tilt = Math.round(view?.position?.tilt ?? 0), yaw = Math.round((ac ? ac.yaw : view?.position?.yaw) ?? 0);
+  const fit = [tilt >= 3 && t('railTilt', { a: tilt }), yaw >= 3 && t('railYaw', { a: yaw })].filter(Boolean).join(', ');
+  const bands = ac ? ac.bands : [...(view?.passes ?? []).map((p): [number, number] => [p.t0, p.t1]), ...(view?.invalid ?? [])];
+  // passages with the current in the contact wire before and after, and the current of the train
+  const passages = ac ? ac.passes.map((p) => ({ ...p, wall: 1000 * (p.t0 + (view?.wallShift ?? 0)) })) : (view?.passes ?? []).map((p) => {
+    const a = railCurrents(p.before, p.zero, geom).wire, b = railCurrents(p.after, p.zero, geom).wire;
+    return { t0: p.t0, wall: p.wall, before: a, after: b, train: b - a };
+  });
   const metric = (label: string, color: string, v: number | undefined) => (
     <View style={st.metric}>
       <Text style={st.metricLabel}><Text style={{ color }}>● </Text>{label}</Text>
-      <Text style={[st.metricValue, { fontSize: 24 }, (view?.passing || view?.moved) && { opacity: 0.4 }]}>{v === undefined ? '–' : amps(v)}<Text style={st.metricUnit}> A</Text></Text>
+      <Text style={[st.metricValue, { fontSize: 24 }, passing && { opacity: 0.4 }]}>{v === undefined ? '–' : amps(v)}<Text style={st.metricUnit}> A</Text></Text>
     </View>
   );
   const { distance: d, height: h } = geom;
   return (
-    <Card title={t('railCard')}>
-      {!view && !rec ? (
-        <>
+    <Card
+      title={t('railCard')}
+      right={(view || rec) && (
+        <Pressable onPress={() => setHelp((v) => !v)} hitSlop={10} accessibilityRole="button" accessibilityLabel={t('railPlace')} aria-expanded={help} style={[st.themeBtn, { width: 44, height: 34 }, help && st.segOn]}>
+          <RailPlacementIcon color={C.text} />
+        </Pressable>
+      )}
+    >
+      {(help || (!view && !rec)) && (
+        <View style={{ marginBottom: view || rec ? 14 : 0 }}>
           <Text style={[st.text, { marginBottom: 10 }]}>{t('railIntro')}</Text>
           <RailPlacement width={width} phone={t('railPhone')} track={t('railTrack')} distance={t('railDistShort')} />
-        </>
-      ) : (
+        </View>
+      )}
+      <Text style={[st.label, { marginTop: 0 }]}>{t('railSystem')}</Text>
+      <Seg options={[...RAIL_MODES]} value={mode} onChange={changeMode} labels={(m) => (m === 'auto' ? t('railAuto') : m === 'dc' ? t('railDc') : `${fmt(Number(m), m === '16.7' ? 1 : 0)} Hz`)} />
+      {mode === 'auto' && view && (
+        <Text style={[st.dim, { marginTop: 6 }]}>{system === null ? t('railSearch') : t('railFound', { a: system === 'dc' ? t('railFoundDc') : `${fmt(RAIL_FREQS[system], system === 0 ? 1 : 0)} Hz` })}</Text>
+      )}
+      {(view || rec) && (
         <>
-          <View style={[st.metrics, { marginBottom: 6 }]}>
+          <View style={[st.metrics, { marginTop: 12, marginBottom: 6 }]}>
             {metric(t('railWire'), C.accentText, now?.wire)}
             {metric(t('railRails'), C.z, now?.rail)}
           </View>
           {note && <Text style={[st.warn, { marginTop: 0, marginBottom: 8 }]}>{note}</Text>}
-          <RailPlot data={plot} end={view?.points[view.points.length - 1]?.t ?? 0} bands={[...(view?.passes ?? []).map((p): [number, number] => [p.t0, p.t1]), ...(view?.invalid ?? [])]} seconds={win * 60} minHalf={2 * res} width={width} height={190} decimalComma={lang === 'sl'} />
-          <Text style={[st.dim, { marginTop: 4, marginBottom: 8 }]}>{t('railDir')}</Text>
+          <RailPlot data={plot} end={view?.points[view.points.length - 1]?.t ?? 0} bands={bands} seconds={win * 60} minHalf={2 * res} rms={fi !== null} width={width} height={190} decimalComma={lang === 'sl'} />
+          <Text style={[st.dim, { marginTop: 4, marginBottom: 8 }]}>{t(fi !== null ? 'railRms' : 'railDir')}{bands.length ? ` ${t('railGrey')}` : ''}{fit ? ` ${t('railFit', { a: fit })}` : ''}</Text>
           <Seg options={RAIL_WINDOWS} value={win} onChange={(v) => { lastRailWin = v; setWin(v); }} labels={(v) => `${v} min`} />
-          {!!view?.passes.length && (
+          {!!passages.length && (
             <>
               <Text style={st.label}>{t('railPasses')}</Text>
               <View style={[st.tableHead, { marginTop: 0 }]}>
                 {(['railTime', 'railBefore', 'railAfter', 'railTrain'] as const).map((k) => <Text key={k} style={st.th}>{t(k)}</Text>)}
               </View>
-              {view.passes.slice(-5).reverse().map((p) => {
-                const a = railCurrents(p.before, p.zero, geom).wire, b = railCurrents(p.after, p.zero, geom).wire;
+              {passages.slice(-5).reverse().map((p) => {
                 const w = new Date(p.wall);
                 return (
                   <View key={p.t0} style={st.tr}>
                     <Text style={st.td}>{`${pad2(w.getHours())}:${pad2(w.getMinutes())}:${pad2(w.getSeconds())}`}</Text>
-                    <Text style={st.td}>{amps(a)}</Text>
-                    <Text style={st.td}>{amps(b)}</Text>
-                    <Text style={[st.td, { fontWeight: '700' }]}>{amps(b - a, false)}</Text>
+                    <Text style={st.td}>{amps(p.before)}</Text>
+                    <Text style={st.td}>{amps(p.after)}</Text>
+                    <Text style={[st.td, { fontWeight: '700' }]}>{amps(p.train, false)}</Text>
                   </View>
                 );
               })}
@@ -437,16 +484,79 @@ const RailCard = React.memo(function RailCard({ rail, onStart, onStop, getTilt, 
       )}
       <Stepper label={t('railDist')} value={`${d} m`} onMinus={d > 3 ? () => change({ distance: d - 1, height: h }) : undefined} onPlus={d < 60 ? () => change({ distance: d + 1, height: h }) : undefined} />
       <Stepper label={t('railHeight')} value={`${fmt(h, 1)} m`} onMinus={h > -5 ? () => change({ distance: d, height: h - 0.5 }) : undefined} onPlus={h < 5 ? () => change({ distance: d, height: h + 0.5 }) : undefined} />
-      <Text style={[st.dim, { marginTop: 8, marginBottom: 10 }]}>{t('railMin', { a: res })}{view ? ` ${t('railNote')}` : ''}</Text>
+      <Text style={[st.dim, { marginTop: 8, marginBottom: 10 }]}>{t('railMin', { a: res })}{fi === 1 || fi === 2 ? ` ${t('railQuiet')}` : ''}{view ? ` ${t(fi !== null ? 'railNoteAc' : 'railNote')}` : ''}</Text>
       {rec ? (
         <View style={{ flexDirection: 'row', gap: 10 }}>
-          <View style={{ flex: 1 }}><Btn title={t('railZero')} onPress={() => rec.setZero()} disabled={!zero} /></View>
+          {fi === null && <View style={{ flex: 1 }}><Btn title={t('railZero')} onPress={() => rec.setZero()} disabled={!zero} /></View>}
           <View style={{ flex: 1 }}><Btn title={t('stop')} kind="danger" onPress={onStop} /></View>
         </View>
       ) : <Btn title={t(view ? 'railAgain' : 'railStart')} onPress={start} />}
     </Card>
   );
 });
+
+/** current of a three-phase line from the field at its frequency (µT RMS, all axes) in the shown measurement */
+function LineCard({ field, freq, ratio, width }: { field: number | null; freq: number; /** measured shape of the field, only in advanced mode */ ratio: number | null; width: number }) {
+  const { t, fmt } = useI18n();
+  const [saved, setSaved] = useState<{ type: LinePreset; own: Partial<Record<LinePreset, LineGeometry>> }>({ type: '20', own: {} });
+  useEffect(() => {
+    AsyncStorage.getItem(LINE_KEY).then((v) => {
+      const s = v ? JSON.parse(v) : null;
+      if (s && s.type in LINE_PRESETS && Object.values(s.own ?? {}).every((g) => lineField(g as LineGeometry).perAmp > 0)) setSaved({ type: s.type, own: s.own ?? {} });
+    }).catch(() => {});
+  }, []);
+  const save = (s: typeof saved) => { setSaved(s); AsyncStorage.setItem(LINE_KEY, JSON.stringify(s)).catch(() => {}); };
+  const { type, own } = saved;
+  const g = own[type] ?? LINE_PRESETS[type];
+  const cable = g.layout === 'cable';
+  const change = (q: Partial<LineGeometry>) => save({ type, own: { ...own, [type]: { ...g, ...q } } });
+  const { perAmp, ratio: expected } = lineField(g);
+  const amps = field === null ? null : field / perAmp;
+  /** stepper of one dimension: big steps for big values, always on a round number */
+  const size = (label: string, k: 'distance' | 'height' | 'spacing', min: number, max: number) => {
+    const v = g[k], cm = cable && k === 'spacing';
+    const grid = (x: number) => (cm ? 0.005 : cable ? 0.1 : k === 'spacing' ? (x < 2 ? 0.1 : 0.5) : x < 10 ? 0.5 : 1);
+    const to = (x: number) => () => change({ [k]: Math.min(max, Math.max(min, Math.round(x * 1000) / 1000)) });
+    const up = grid(v + 1e-6), down = grid(v - 1e-6);
+    return (
+      <Stepper label={label} value={cm ? `${fmt(100 * v, 1)} cm` : `${fmt(v, 1)} m`}
+        onMinus={v > min + 1e-6 ? to((Math.ceil(v / down - 1e-6) - 1) * down) : undefined}
+        onPlus={v < max - 1e-6 ? to((Math.floor(v / up + 1e-6) + 1) * up) : undefined} />
+    );
+  };
+  return (
+    <Card title={t('lineCard')}>
+      <View style={st.metrics}>
+        <Metric big label={t('lineCurrent')} value={amps === null ? '–' : fmt(amps, amps < 10 ? 1 : 0)} unit="A" />
+        <Metric big label={t('lineField', { f: fmt(freq, freq % 1 > 0.2 && freq % 1 < 0.8 ? 1 : 0) })} value={field === null ? '–' : fmt(field, field < 10 ? 2 : 1)} unit="µT" />
+      </View>
+      {ratio !== null && (
+        <View style={st.metrics}>
+          <Metric label={t('lineShape')} value={fmt(100 * ratio, 0)} unit="%" />
+          <Metric label={t('lineExpected')} value={fmt(100 * expected, 0)} unit="%" />
+        </View>
+      )}
+      <Text style={st.label}>{t('lineType')}</Text>
+      <Seg options={['0.4', '20', '110', '400', 'cable'] as LinePreset[]} value={type} onChange={(k) => save({ type: k, own })} labels={(k) => (k === 'cable' ? t('lineCable') : `${fmt(Number(k), k === '0.4' ? 1 : 0)} kV`)} />
+      <View style={{ marginTop: 12 }}>
+        <LineSketch points={conductors(g)} distance={`${fmt(g.distance, 1)} m`} height={`${fmt(g.height, 1)} m`} phone={t('railPhone')} width={width} />
+      </View>
+      {!cable && (
+        <>
+          <Text style={st.label}>{t('lineLayout')}</Text>
+          <Seg options={['flat', 'delta', 'vertical'] as LineLayout[]} value={g.layout} onChange={(layout) => change({ layout })} labels={(k) => t(k === 'flat' ? 'lineFlat' : k === 'delta' ? 'lineDelta' : 'lineVertical')} />
+        </>
+      )}
+      {size(t('lineDistance'), 'distance', 0, 100)}
+      {size(t(cable ? 'lineDepth' : 'lineHeight'), 'height', cable ? 0.1 : 0.5, cable ? 5 : 60)}
+      {size(t('lineSpacing'), 'spacing', cable ? 0.01 : 0.1, cable ? 0.3 : 15)}
+      {own[type] && (
+        <Pressable onPress={() => { const { [type]: _, ...rest } = own; save({ type, own: rest }); }} hitSlop={10} style={{ marginTop: 12 }}><Text style={st.link}>{t('lineTypical')}</Text></Pressable>
+      )}
+      <Text style={[st.dim, { marginTop: 10 }]}>{t('lineNote')}</Text>
+    </Card>
+  );
+}
 
 function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (l: Lang) => void; theme: Theme; setTheme: (t: Theme) => void }) {
   useKeepAwake();
@@ -573,7 +683,8 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   const setTab = (k: Tab) => { tabRef.current = k; setTabState(k); AsyncStorage.setItem(TAB_KEY, k).catch(() => {}); };
   useEffect(() => {
     AsyncStorage.getItem(TAB_KEY).then((v) => {
-      const k = TABS.find((q) => q === v);
+      // the spectrum had its own tab before b80
+      const k = TABS.find((q) => q === (v === 'spec' ? 'space' : v));
       if (k) { tabRef.current = k; setTabState(k); }
     }).catch(() => {});
   }, []);
@@ -583,8 +694,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   const startRail = useCallback(() => { const rec = new RailRecorder(); railRef.current = rec; setRail({ rec, on: true }); }, []);
   const stopRail = useCallback(() => { railRef.current = null; setRail((r) => r && { ...r, on: false }); }, []);
   /** tilt of the phone from level (degrees), smoothed */
-  const tiltRef = useRef<number | null>(null);
-  const getTilt = useCallback(() => tiltRef.current, []);
   const [infoOpen, setInfoOpen] = useState(false);
   const [expOpen, setExpOpen] = useState(false);
   const [aliasOpen, setAliasOpen] = useState(false);
@@ -728,12 +837,6 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           const ios = Platform.OS === 'ios';
           const k = Math.PI / 180;
           msub = DeviceMotion.addListener((d) => {
-            const g = d.accelerationIncludingGravity;
-            const gn = g ? Math.hypot(g.x, g.y, g.z) : 0;
-            if (gn > 5) {
-              const a = (Math.acos(Math.min(1, Math.abs(g.z) / gn)) * 180) / Math.PI;
-              tiltRef.current = tiltRef.current === null ? a : tiltRef.current + 0.05 * (a - tiltRef.current);
-            }
             const r = d.rotationRate;
             if (!r) return;
             const acc = d.acceleration;
@@ -747,6 +850,12 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
               a: acc ? Math.hypot(acc.x, acc.y, acc.z) : 0,
             });
             if (mb.length > 5000) mb.splice(0, mb.length - 4000);
+            const g = d.accelerationIncludingGravity;
+            if (railRef.current && g) {
+              // gravity without the shaking of the phone; iOS gives it pointing down, Android up
+              const k1 = ios ? -1 : 1, m = mb[mb.length - 1];
+              railRef.current.motion({ t: m.t, up: { x: k1 * (g.x - (acc?.x ?? 0)), y: k1 * (g.y - (acc?.y ?? 0)), z: k1 * (g.z - (acc?.z ?? 0)) }, w: { x: m.wx, y: m.wy, z: m.wz } });
+            }
           });
         })
         .catch(() => {});
@@ -1120,8 +1229,12 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
   const ok = measurements.filter((m) => m.result.ok);
   const spec = useMemo(() => {
     const r = selected?.result;
-    if (tab !== 'spec' || !selected || !r || !r.ok) return null;
+    if (tab !== 'space' || !selected || !r || !r.ok) return null;
     return computeSpectrum(selected.samples, r.direction, r.frequency, r.maxHarmonic);
+  }, [selected, tab]);
+  const lineB = useMemo(() => {
+    const r = selected?.result;
+    return tab === 'lines' && selected && r?.ok ? lineFrequencyField(selected.samples, r.frequency) : null;
   }, [selected, tab]);
   // spekter ozadja v isti smeri, prenesen na mrežo spektra meritve
   const bgAmp = useMemo(() => {
@@ -1204,7 +1317,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
       <StatusBar style={theme === 'dark' ? 'light' : 'dark'} />
       <MainScroll>
         <View style={st.headRow}>
-          <Image source={LOGO[theme]} style={st.logo} resizeMode="contain" accessibilityLabel="Intogrid" />
+          <Image source={LOGO[theme]} style={[st.logo, width < 340 && { width: 130, height: 130 / 8.68 }]} resizeMode="contain" accessibilityLabel="Intogrid" />
           <View style={st.headBtns}>
           <Pressable onPress={() => setInfoOpen(true)} style={st.themeBtn} accessibilityLabel="Info">
             <Text style={[st.headIcon, { fontWeight: '700', fontStyle: 'italic' }]}>i</Text>
@@ -1530,8 +1643,8 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
 
         {tab !== 'rail' && liveBar}
         {/* other tabs: which measurement is shown, and Start when live measurement is off */}
-        {(tab === 'field' || tab === 'space' || tab === 'spec') && measurements.length > 0 && <View style={{ marginBottom: 14 }}>{chips}</View>}
-        {(tab === 'field' || tab === 'space' || tab === 'spec') && !liveMode && recProgress === null && available && (
+        {(tab === 'field' || tab === 'space' || tab === 'lines') && measurements.length > 0 && <View style={{ marginBottom: 14 }}>{chips}</View>}
+        {(tab === 'field' || tab === 'space' || tab === 'lines') && !liveMode && recProgress === null && available && (
           <View style={{ marginBottom: 14 }}><Btn title={t('live')} onPress={toggleLive} disabled={busy || (freqMode === 'p' && !customOk)} /></View>
         )}
 
@@ -1549,7 +1662,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           </Card>
         )}
 
-        {(tab === 'measure' || tab === 'field' || tab === 'spec') && selected && res && !res.ok && (
+        {tab !== 'rail' && selected && res && !res.ok && (
           <Card title={`${t('result')} · ${labelOf(selected)}`}>
             <Text style={st.warn}>{msgText(res.error)}</Text>
             {!showingLive && (
@@ -1879,7 +1992,7 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           />
         )}
 
-        {tab === 'spec' && res?.ok && spec && (
+        {tab === 'space' && res?.ok && spec && (
           <Card title={t('spectrum')} right={<Text style={st.dim}>µT RMS</Text>}>
             <SpectrumPlot {...spec} width={chartW} height={190} decimalComma={lang === 'sl'} bgAmp={bgAmp} scale={scales.spec} />
             <LinLog label={t('yScale')} value={scales.spec} onChange={(v) => setScale('spec', v)} />
@@ -1925,13 +2038,23 @@ function MainScreen({ lang, setLang, theme, setTheme }: { lang: Lang; setLang: (
           </Card>
         )}
 
-        {(tab === 'field' || tab === 'spec') && !selected && (
-          <Card title={t(tab === 'field' ? 'fieldCard' : 'spectrum')}><Text style={st.dim}>{t(available === false ? 'noSensor' : liveMode ? 'tabWait' : 'tabNone')}</Text></Card>
+        {(tab === 'field' || tab === 'lines') && !selected && (
+          <Card title={t(tab === 'field' ? 'fieldCard' : 'lineCard')}><Text style={st.dim}>{t(available === false ? 'noSensor' : liveMode ? 'tabWait' : 'tabNone')}</Text></Card>
         )}
+
+        {tab === 'lines' && (() => {
+          const damped = res?.ok ? res.quality.warnings.find((w) => w.key === 'w.attenuated') : undefined;
+          return (
+            <>
+              {damped && <Card title={t('sensorMode')}><Text style={st.warn}>{msgText(damped)}</Text></Card>}
+              <LineCard field={lineB} freq={res?.ok ? res.frequency : 50} ratio={(adv && res?.ok && res.space?.ratio) || null} width={chartW} />
+            </>
+          );
+        })()}
 
         {tab === 'rail' && (available === false
           ? <Card title={t('railCard')}><Text style={st.dim}>{t('noSensor')}</Text></Card>
-          : <RailCard rail={rail} onStart={startRail} onStop={stopRail} getTilt={getTilt} width={chartW} theme={theme} />)}
+          : <RailCard rail={rail} onStart={startRail} onStop={stopRail} width={chartW} theme={theme} />)}
 
         {tab === 'measure' && ok.length >= 2 && <Compare items={ok} chartW={chartW} onClear={askClearSaved} />}
 

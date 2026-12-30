@@ -8,6 +8,8 @@ import { backgroundCov, backgroundField, backgroundIn, covRms } from '../src/bac
 import { quickSpace, QuickTracker } from '../src/quickfield.ts';
 import { RailRecorder, railCurrents, type RailGeometry } from '../src/railway.ts';
 import { runScene, SCENE, type Scene } from './railway-scene.ts';
+import { acView, RAIL_FREQS } from '../src/railwayac.ts';
+import { conductors, LINE_PRESETS, lineField, lineFrequencyField } from '../src/threephase.ts';
 
 const cases = [
   { name: '100 Hz senzor (npr. 18 Pro), 20 s', opt: { sampleRate: 99.73 } },
@@ -248,6 +250,13 @@ const check = (name: string, ok: boolean, info: string) => { console.log(`${ok ?
     ['fed from both sides 60/40', { ...SCENE, fA: 0.6 }, -360, 540],
     ['20 m from the track, phone 1.5 m below the rails', { ...SCENE, d: 20, h: -1.5 }, 0, 900],
     ['phone laid 10° askew', { ...SCENE, fA: 0, askew: 10 }, -900, 0],
+    ['turned 45°', { ...SCENE, askew: 45 }, 0, 900],
+    ['turned −55°, substation ahead', { ...SCENE, fA: 0, askew: -55 }, -900, 0],
+    ['turned −30°, 20 m from the track', { ...SCENE, d: 20, askew: -30 }, 0, 900],
+    ['fast train, turned −30°', { ...SCENE, v: 45, askew: -30 }, 0, 900],
+    ['leaned 38° and turned 20°', { ...SCENE, askew: 20, roll: -25, pitch: 30 }, 0, 900],
+    ['phone standing upright', { ...SCENE, fA: 0, askew: 25, pitch: 90 }, -900, 0],
+    ['train stops beside the phone for 40 s', { ...SCENE, askew: 25, stop: 40, T: 130 }, 0, 900],
     ['freight train with 25 cars', { ...SCENE, v: 15, wagons: 25, T: 120 }, 0, 900],
   ] as [string, Scene, number, number][]) {
     const r = one(s), tol = s.d > 15 ? 150 : 90;
@@ -257,6 +266,20 @@ const check = (name: string, ok: boolean, info: string) => { console.log(`${ok ?
   }
   const lk = one(SCENE);
   check('railway: rails leak current ahead of the train', near(lk.far.wire, 0, 60) && lk.far.rail > 120 && lk.far.rail < 320, `wire ${lk.far.wire.toFixed(0)} A, rails ${lk.far.rail.toFixed(0)} A (model ~230)`);
+  // seen on a real line on 2026-12-30: everything after the passage was grey and without the current
+  const late = runScene({ ...SCENE, askew: 30, pitch: 12, T: 120 });
+  const end = late.rec.points[late.rec.points.length - 1], pos = late.rec.position()!;
+  check('railway: current after the passage stays visible, tilt and turn are found', !late.rec.invalid.length && !late.rec.passing && near(railCurrents(end, end.zero!, { distance: 10, height: 0 }).wire, 900, 60)
+    && near(pos.tilt, 12, 1) && near(pos.yaw!, 30, 4), `tilt ${pos.tilt.toFixed(0)}° (12), turn ${pos.yaw?.toFixed(0)}° (30)`);
+  const lifted = runScene({ ...SCENE, askew: 25, bump: 75 });
+  check('railway: picking up the phone hides only what follows', lifted.rec.passes.length === 1 && lifted.rec.invalid.length === 1 && near(lifted.rec.invalid[0][0], 575, 1.5), `hidden from ${(lifted.rec.invalid[0]?.[0] - 500).toFixed(1)} s (75)`);
+  const again = runScene({ ...SCENE, pass: 900, wagons: 0, I: () => 0, bump: 40, bumpBy: [-25, 35], tapZero: 41, T: 46 });
+  check('railway: Zero right after a move waits 3 s for the phone to be still', !again.rec.moved && !again.rec.waiting && near(again.rec.position()!.tilt, 35, 1) && near(again.rec.invalid[0][1], 543.7, 0.8), `new zero at ${(again.rec.invalid[0][1] - 500).toFixed(1)} s, tilt ${again.rec.position()!.tilt.toFixed(0)}°`);
+  const laid = runScene({ ...SCENE, askew: -40, bump: 8, bumpBy: [40, 30] });
+  const start = Math.max(...laid.rec.points.filter((p) => p.t < 540).map((p) => Math.abs(railCurrents(p, p.zero!, { distance: 10, height: 0 }).wire)));
+  check('railway: phone laid down after Start gets a new zero by itself', !laid.rec.moved && !laid.rec.invalid.length && laid.rec.passes.length === 1 && start < 80, `passages ${laid.rec.passes.length}, largest current at the start ${start.toFixed(0)} A`);
+  const steep = runScene({ ...SCENE, pass: 900, T: 100, wagons: 0, fA: 0, askew: 40, I: (t) => (t < 20 ? 0 : 600 + 500 * Math.sin(t / 3)) });
+  check('railway: changing current with the phone turned 40° is not a passage', !steep.rec.passes.length && !steep.rec.passing && !steep.rec.moved && near(steep.rec.position()!.yaw!, 40, 3), `passages ${steep.rec.passes.length}, turn ${steep.rec.position()!.yaw?.toFixed(0)}° (40)`);
   const quiet = runScene({ ...SCENE, pass: 900, T: 100, wagons: 0, fA: 0, askew: 10, I: (t) => (t < 20 ? 0 : 600 + 500 * Math.sin(t / 3)) });
   check('railway: changing current alone is not a passage', !quiet.rec.passes.length && !quiet.rec.passing && !quiet.rec.moved, `passages ${quiet.rec.passes.length}`);
   const bump = runScene({ ...SCENE, pass: 900, wagons: 0, I: () => 0, bump: 40, T: 60 });
@@ -269,5 +292,76 @@ const check = (name: string, ok: boolean, info: string) => { console.log(`${ok ?
   const gap = new RailRecorder();
   for (let i = 0; i < 1000; i++) gap.push({ t: i / 100 + (i > 600 ? 20 : 0), x: 1, y: 2, z: 3 });
   check('railway: missing samples break the line', gap.points.filter((p) => p.gap).length === 1 && !gap.passes.length, `breaks ${gap.points.filter((p) => p.gap).length}`);
+}
+
+// --- alternating current beside a railway
+{
+  const base: Scene = { ...SCENE, leak: 2500, drop: 0.03, T: 95, askew: 20, I: (t) => 300 * Math.max(0, Math.min(1, (t - 15) / 10)) };
+  const g = { distance: SCENE.d, height: SCENE.h };
+  const run = (q: Partial<Scene>, use?: 0 | 1 | 2) => {
+    const s = { ...base, ...q }, { rec } = runScene(s), sys = rec.finder.system();
+    const fi = use ?? (typeof sys === 'number' ? sys : 1);
+    return { sys, v: acView(rec.points, fi, g) };
+  };
+  const near = (a: number, b: number, tol: number) => Math.abs(a - b) <= tol;
+  for (const f of RAIL_FREQS) {
+    const { sys, v } = run({ ac: f }), p = v.passes[0];
+    check(`railway AC: ${f} Hz is found, train of 300 A`, sys === RAIL_FREQS.indexOf(f) && v.passes.length === 1 && near(p.train, 300, 15), `system ${sys}, train ${p?.train.toFixed(0)} A`);
+  }
+  const both = run({ ac: 50, fA: 0.6 }).v.passes[0];
+  check('railway AC: fed from both sides, the parts add up', !!both && near(both.train, 300, 15) && near(both.before, 120, 10) && near(both.after, 180, 10), `${both?.before.toFixed(0)} → ${both?.after.toFixed(0)}, train ${both?.train.toFixed(0)} A`);
+  for (const [n, q] of [['turned by 45°', { askew: 45 }], ['tilted', { roll: -25, pitch: 30 }]] as [string, Partial<Scene>][]) {
+    const p = run({ ac: 16.7, ...q }).v.passes[0];
+    check(`railway AC: phone ${n}`, !!p && near(p.train, 300, 15), `train ${p?.train.toFixed(0)} A`);
+  }
+  const stands = run({ ac: 50, stop: 40, T: 130, I: (t: number) => (t > 55 && t < 98 ? 30 : 300) }).v;
+  check('railway AC: a train that stops beside the phone is one passage', stands.passes.length === 1 && near(stands.passes[0].train, 300, 15), `passages ${stands.passes.length}`);
+  const only = run({ ac: 50, pass: 900, wagons: 0, fA: 0, I: (t: number) => 200 + 100 * Math.sin(t / 3) }).v;
+  check('railway AC: a changing current is not a passage', only.passes.length === 0, `passages ${only.passes.length}`);
+  check('railway AC: direct current is found beside 50 Hz of other lines', run({ ...SCENE, ac: undefined, other: [0.3, 0.2, 0.35] }).sys === 'dc');
+  check('railway AC: 16.7 Hz is found beside 50 Hz of other lines', run({ ac: 16.7, other: [0.3, 0.2, 0.35] }).sys === 0);
+  check('railway AC: nothing is found without a current', run({ I: () => 0, pass: 900, wagons: 0, T: 120, leak: 0 }).sys === null);
+  // samples missing for 0.2–0.4 s every few seconds: the line stays whole and shows the same current
+  const holes = new RailRecorder();
+  for (let i = 0; i < 40 * 102.4; i++) {
+    const t = i / 102.4, c = 300 * Math.SQRT2 * Math.cos(2 * Math.PI * 50.01 * t);
+    if (t % 3.1 < 0.2 + 0.05 * (Math.floor(t / 3.1) % 5)) continue;
+    holes.push({ t, x: 20 - 0.0084 * c, y: 5, z: 0.0154 * c });
+  }
+  const hv = acView(holes.points, 1, { distance: 10, height: 0 }), hp = hv.points.filter((p) => !p.faint);
+  check('railway AC: short lack of samples', hp.length > 130 && !hp.some((p) => p.gap) && hp.every((p) => near(p.wire, 300, 12)) && !hv.passes.length, `${hp.length} points, ${Math.min(...hp.map((p) => p.wire)).toFixed(0)}–${Math.max(...hp.map((p) => p.wire)).toFixed(0)} A`);
+  const moved = run({ ac: 50, bump: 75 }).v;
+  check('railway AC: moving the phone is no passage', moved.passes.length === 1 && moved.points.some((p) => p.faint), `passages ${moved.passes.length}`);
+}
+
+// --- three-phase line: closed formula against currents followed in time
+for (const [name, g] of Object.entries(LINE_PRESETS)) {
+  let s = 0, hi = 0, lo = Infinity;
+  const N = 720, pts = conductors(g);
+  for (let i = 0; i < N; i++) {
+    let x = 0, z = 0;
+    pts.forEach(([dx, dz], j) => { const c = (0.2 * Math.SQRT2 * Math.cos(2 * Math.PI * (i / N - j / 3))) / (dx * dx + dz * dz); x -= dz * c; z += dx * c; });
+    const b = Math.hypot(x, z); s += (b * b) / N; hi = Math.max(hi, b); lo = Math.min(lo, b);
+  }
+  const f = lineField(g);
+  check(`three-phase line ${name}: field per ampere and shape`, Math.abs(f.perAmp / Math.sqrt(s) - 1) < 1e-6 && Math.abs(f.ratio - lo / hi) < 0.01, `${f.perAmp.toExponential(2)} µT/A`);
+}
+{
+  // the whole way: samples of a three-phase line in a turned phone → analysis → current; at 25 A the field is weaker than the noise
+  for (const I of [250, 25]) {
+  const g = LINE_PRESETS['110'], fs = 102.4, raw: { t: number; x: number; y: number; z: number }[] = [];
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5) * 0.5;
+  for (let i = 0; i < 10 * fs; i++) {
+    const t = i / fs; let x = 0, z = 0;
+    conductors(g).forEach(([dx, dz], j) => { const c = (0.2 * I * Math.SQRT2 * Math.cos(2 * Math.PI * (50.01 * t - j / 3))) / (dx * dx + dz * dz); x -= dz * c; z += dx * c; });
+    // turned by 35° about the vertical and by 50° about the long side
+    const a = 0.61, b = 0.87, x1 = x * Math.cos(a), y1 = x * Math.sin(a);
+    raw.push({ t, x: x1 * Math.cos(b) + z * Math.sin(b) + 20 + rnd(), y: y1 - 30 + rnd(), z: -x1 * Math.sin(b) + z * Math.cos(b) + 10 + rnd() });
+  }
+  const r = analyze(raw, 'auto', 50);
+  const amps = r.ok ? lineFrequencyField(raw, r.frequency)! / lineField(g).perAmp : 0;
+  check(`three-phase line: ${I} A from the samples of a turned phone`, Math.abs(amps - I) < 5, `${amps.toFixed(1)} A`);
+  }
 }
 process.exit(fail ? 1 : 0);

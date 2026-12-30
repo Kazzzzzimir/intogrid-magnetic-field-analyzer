@@ -18,10 +18,22 @@ export interface Scene {
   wagons: number;
   /** duration (s) */
   T: number;
-  /** phone turned about the vertical (degrees) */
-  askew?: number;
-  /** the phone is moved at this time (s) */
-  bump?: number;
+  /** phone turned about the vertical, then leaned about its long and its short edge (degrees) */
+  askew?: number; roll?: number; pitch?: number;
+  /** the phone is moved at this time (s) by these angles (about the vertical, about the short edge; degrees) */
+  bump?: number; bumpBy?: [number, number];
+  /** alternating current of this frequency (Hz); the currents are then RMS values */
+  ac?: number;
+  /** steady 50 Hz field of other lines (µT RMS, in the axes of the track) */
+  other?: V;
+  /** share of samples that the phone leaves out */
+  drop?: number;
+  /** Zero is tapped at this time (s) */
+  tapZero?: number;
+  /** no motion sensors */
+  blind?: boolean;
+  /** the train stops beside the phone for this long (s) */
+  stop?: number;
 }
 export const SCENE: Scene = {
   d: 10, h: 0, v: 22, pass: 60, fA: 1, yA: -6000, yB: 9000, leak: 8000, wagons: 6, T: 90,
@@ -43,6 +55,17 @@ function dipole(p: V, m: V, o: V) {
 }
 const GRID = [0, 3, 6, 10, 15, 22, 32, 48, 70, 100, 150, 250, 500, 1000, 2000, 4000].flatMap((v) => (v ? [v, -v] : [0]));
 
+/** constant field of the Earth in the axes of the track, and the offset of the sensor in the axes of the phone (µT) */
+const EARTH: V = [14, -17, -42], OFFSET: V = [60, -35, 110];
+
+/** track axes to phone axes */
+function attitude(yaw: number, roll: number, pitch: number): V[] {
+  const k = Math.PI / 180, mul = (a: V[], b: V[]) => a.map((r) => [0, 1, 2].map((j) => r[0] * b[0][j] + r[1] * b[1][j] + r[2] * b[2][j]) as V);
+  const [cy, sy, cr, sr, cp, sp] = [yaw, roll, pitch].flatMap((q) => [Math.cos(q * k), Math.sin(q * k)]);
+  return mul([[1, 0, 0], [0, cp, sp], [0, -sp, cp]], mul([[cr, 0, -sr], [0, 1, 0], [sr, 0, cr]], [[cy, sy, 0], [-sy, cy, 0], [0, 0, 1]]));
+}
+const turn = (m: V[], v: V): V => m.map((r) => r[0] * v[0] + r[1] * v[1] + r[2] * v[2]) as V;
+
 export function runScene(s: Scene) {
   let seed = 7;
   const rnd = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };
@@ -51,13 +74,14 @@ export function runScene(s: Scene) {
   const rec = new RailRecorder();
   const drift: V = [0, 0, 0];
   const log: ({ t: number } & Vec)[] = [];
-  let f: V = [0, 0, 0], last = -1;
+  let f: V = [0, 0, 0], iron: V = [0, 0, 0], last = -1, tick = 0, phase = 0;
   const W = 5.5 - s.h, R = -s.h;
   for (let t = 0; t < s.T; t += 1 / 102.4) {
     if (t - last > 0.05) {
       last = t;
-      const p = (t - s.pass) * s.v, I = s.I(t);
+      const p = (t < s.pass ? t - s.pass : Math.max(0, t - s.pass - (s.stop ?? 0))) * s.v, I = s.I(t);
       f = [0, 0, 0];
+      iron = [0, 0, 0];
       segment([s.d, s.yA, W], [s.d, p, W], I * s.fA, f);
       segment([s.d, s.yB, W], [s.d, p, W], I * (1 - s.fA), f);
       segment([s.d, p, W], [s.d, p, R], I, f);
@@ -69,14 +93,31 @@ export function runScene(s: Scene) {
         const ir = flow(y, p, I) - flow(y, s.yA, I * s.fA) - flow(y, s.yB, I * (1 - s.fA));
         for (const q of [-0.75, 0.75]) segment([s.d + q, g[i - 1], R], [s.d + q, g[i], R], ir / 2, f);
       }
-      if (s.wagons) dipole([s.d, p - 9, 2 - s.h], [4000, 1500, -9000], f);
-      wagons.forEach((m, i) => dipole([s.d, p - 32 - 25 * i, 1.8 - s.h], m, f));
+      if (s.wagons) dipole([s.d, p - 9, 2 - s.h], [4000, 1500, -9000], iron);
+      wagons.forEach((m, i) => dipole([s.d, p - 32 - 25 * i, 1.8 - s.h], m, iron));
       for (let a = 0; a < 3; a++) drift[a] += gauss() * 0.004;
     }
-    const a = ((s.askew ?? 0) * Math.PI) / 180;
-    let x = f[0] * Math.cos(a) + f[1] * Math.sin(a), y = f[1] * Math.cos(a) - f[0] * Math.sin(a), z = f[2];
-    if (s.bump && t > s.bump) { x += 6; y -= 9; z += 3; }
-    rec.push({ t: t + 500, x: 22 + x + drift[0] + 0.17 * gauss(), y: -5 + y + drift[1] + 0.17 * gauss(), z: -41 + z + drift[2] + 0.17 * gauss() });
+    // position of the phone; moving it takes half a second
+    const pose = (q: number) => {
+      const k = s.bump ? Math.max(0, Math.min(1, (q - s.bump) / 0.5)) : 0, b = s.bumpBy ?? [12, 4];
+      return attitude((s.askew ?? 0) + k * b[0], s.roll ?? 0, (s.pitch ?? 0) + k * b[1]);
+    };
+    const m = pose(t);
+    if (s.tapZero && t >= s.tapZero && t - 1 / 102.4 < s.tapZero) rec.setZero();
+    if (!s.blind && ++tick % 2 === 0) {
+      // rotation rate in phone axes from the position a moment earlier, with noise and the shaking of the ground
+      const h = 2 / 102.4, m0 = pose(t - h), near = Math.abs((t - s.pass) * s.v) < 80 ? 0.03 : 0;
+      const w = [0, 1, 2].map((i) => { const [j, k] = [(i + 1) % 3, (i + 2) % 3]; return (m0[j][0] * m[k][0] + m0[j][1] * m[k][1] + m0[j][2] * m[k][2]) / -h + 0.002 * gauss() + near * gauss(); });
+      const u = turn(m, [0.002 * gauss(), 0.002 * gauss(), 1]);
+      rec.motion({ t: t + 500, up: { x: u[0], y: u[1], z: u[2] }, w: { x: w[0], y: w[1], z: w[2] } });
+    }
+    // the frequency of the grid wanders a little; a locomotive adds the third and the fifth harmonic
+    phase += (2 * Math.PI * ((s.ac ?? 0) * (1 + 0.0004 * Math.sin(t / 15)))) / 102.4;
+    const wave = s.ac ? Math.SQRT2 * (Math.cos(phase) + 0.15 * Math.cos(3 * phase + 1) + 0.06 * Math.cos(5 * phase)) : 1;
+    const hum = Math.SQRT2 * Math.cos(2 * Math.PI * 50.01 * t), o = s.other ?? [0, 0, 0];
+    if (s.drop && rnd() < s.drop) continue;
+    const q = turn(m, [0, 1, 2].map((i) => f[i] * wave + iron[i] + o[i] * hum + EARTH[i]) as V);
+    rec.push({ t: t + 500, x: OFFSET[0] + q[0] + drift[0] + 0.17 * gauss(), y: OFFSET[1] + q[1] + drift[1] + 0.17 * gauss(), z: OFFSET[2] + q[2] + drift[2] + 0.17 * gauss() });
     const n = Math.floor(t) !== Math.floor(t + 1 / 102.4) ? rec.now() : null;
     if (n) log.push({ t, ...n });
   }

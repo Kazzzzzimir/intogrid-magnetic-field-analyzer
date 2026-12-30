@@ -1,5 +1,5 @@
 import React from 'react';
-import Svg, { Circle, G, Line, Path, Rect, Text as SvgText } from 'react-native-svg';
+import Svg, { Circle, G, Line, Path, Rect, Text as SvgText, ClipPath, Defs } from 'react-native-svg';
 import type { Harmonic, Sample } from './analysis';
 
 export const DARK = {
@@ -477,16 +477,17 @@ export function TrendPlot({ data, width, height, decimalComma = true, scale = 'l
 }
 
 /** one moment on the railway graph: currents in amperes (signed, positive = to the left) */
-export interface RailPlotPoint { t: number; wire: number; rail: number; gap?: boolean }
+export interface RailPlotPoint { t: number; wire: number; rail: number; gap?: boolean; /** the phone was moved: drawn faintly, without a say in the scale */ faint?: boolean }
 
 /**
- * Direct currents beside a railway: contact wire and rails on one ampere axis with zero in the middle.
- * bands: times when a train was beside the phone (the values there are not currents);
+ * Currents beside a railway: contact wire and rails on one ampere axis with zero in the middle, or at the
+ * bottom for alternating current (rms), which has no direction.
+ * bands: times when a train was beside the phone or the phone was moved (the values there are not currents);
  * minHalf: smallest half range, so that sensor drift does not look like a current.
  */
-export function RailPlot({ data, end, bands, seconds, minHalf, width, height, decimalComma = true }: {
+export function RailPlot({ data, end, bands, seconds, minHalf, rms = false, width, height, decimalComma = true }: {
   /** end: time of the newest sample (the line may stop earlier) */
-  data: RailPlotPoint[]; end: number; bands: [number, number][]; seconds: number; minHalf: number; width: number; height: number; decimalComma?: boolean;
+  data: RailPlotPoint[]; end: number; bands: [number, number][]; seconds: number; minHalf: number; rms?: boolean; width: number; height: number; decimalComma?: boolean;
 }) {
   if (data.length < 2) {
     return <Svg width={width} height={height}><Rect x={0} y={0} width={width} height={height} fill="none" stroke={C.grid} /></Svg>;
@@ -497,20 +498,22 @@ export function RailPlot({ data, end, bands, seconds, minHalf, width, height, de
   const t0 = t1 - span;
   const pts = data.filter((p) => p.t >= t0);
   let m = minHalf;
-  for (const p of pts) m = Math.max(m, Math.abs(p.wire), Math.abs(p.rail));
-  const max = niceMax(m * 1.05);
+  const sure = pts.filter((p) => !p.faint);
+  for (const p of sure.length ? sure : pts) m = Math.max(m, Math.abs(p.wire), Math.abs(p.rail));
+  const max = niceMax(m * 1.05), min = rms ? 0 : -max;
   const X = (t: number) => L + ((t - t0) / span) * (R - L);
-  const Y = (v: number) => top + ((max - v) / (2 * max)) * (bot - top);
+  const Y = (v: number) => top + ((max - v) / (max - min)) * (bot - top);
   // many points per pixel column: draw only the smallest and the largest value of the column
   const cols = Math.max(1, Math.round(R - L));
-  const pathFor = (k: 'wire' | 'rail') => {
+  const pathFor = (k: 'wire' | 'rail', faint: boolean) => {
     let d = '', pen = 'M';
     const add = (p: RailPlotPoint) => { d += `${pen}${X(p.t).toFixed(1)},${Y(p[k]).toFixed(1)}`; pen = 'L'; };
     for (let i = 0; i < pts.length;) {
+      if (!!pts[i].faint !== faint) { pen = 'M'; i++; continue; }
       if (pts[i].gap) pen = 'M';
       const c = Math.floor(((pts[i].t - t0) / span) * cols);
       let lo = i, hi = i, j = i + 1;
-      for (; j < pts.length && !pts[j].gap && Math.floor(((pts[j].t - t0) / span) * cols) === c; j++) {
+      for (; j < pts.length && !pts[j].gap && !!pts[j].faint === faint && Math.floor(((pts[j].t - t0) / span) * cols) === c; j++) {
         if (pts[j][k] < pts[lo][k]) lo = j;
         if (pts[j][k] > pts[hi][k]) hi = j;
       }
@@ -526,16 +529,16 @@ export function RailPlot({ data, end, bands, seconds, minHalf, width, height, de
   return (
     <Svg width={width} height={height}>
       {bands.filter(([a, b]) => b > t0 && a < t1).map(([a, b]) => (
-        <Rect key={a} x={X(Math.max(a, t0))} y={top} width={Math.max(2, X(Math.min(b, t1)) - X(Math.max(a, t0)))} height={bot - top} fill={C.dim} fillOpacity={0.25} />
+        <Rect key={a} x={X(Math.max(a, t0))} y={top} width={Math.max(2, X(Math.min(b, t1)) - X(Math.max(a, t0)))} height={bot - top} fill={C.dim} fillOpacity={0.18} />
       ))}
-      {[max, max / 2, 0, -max / 2, -max].map((v, i) => (
+      {[0, 1, 2, 3, 4].map((i) => max - ((max - min) * i) / 4).map((v, i) => (
         <G key={i}>
           <Line x1={L} x2={width} y1={Y(v)} y2={Y(v)} stroke={v === 0 ? C.dim : C.grid} strokeWidth={1} />
           {i % 2 === 0 && <SvgText x={L - 4} y={Y(v) + 4} fill={C.dim} fontSize={10} textAnchor="end">{tickLabel(Math.abs(v), decimalComma)}</SvgText>}
         </G>
       ))}
-      <SvgText x={L + 4} y={top + 11} fill={C.dim} fontSize={10}>←</SvgText>
-      <SvgText x={L + 4} y={bot - 4} fill={C.dim} fontSize={10}>→</SvgText>
+      {!rms && <SvgText x={L + 4} y={top + 11} fill={C.dim} fontSize={10}>←</SvgText>}
+      {!rms && <SvgText x={L + 4} y={bot - 4} fill={C.dim} fontSize={10}>→</SvgText>}
       {ticks.map((k) => (
         <G key={`t${k}`}>
           {k > 0 && <Line x1={X(t1 - k)} x2={X(t1 - k)} y1={top} y2={bot} stroke={C.grid} strokeWidth={1} />}
@@ -547,8 +550,57 @@ export function RailPlot({ data, end, bands, seconds, minHalf, width, height, de
         </G>
       ))}
       <SvgText x={L - 4} y={height - 3} fill={C.dim} fontSize={9} textAnchor="end">[A]</SvgText>
-      <Path d={pathFor('rail')} stroke={C.z} strokeWidth={1.6} fill="none" />
-      <Path d={pathFor('wire')} stroke={C.accentText} strokeWidth={2} fill="none" />
+      <Defs><ClipPath id="railArea"><Rect x={L} y={top} width={R - L} height={bot - top} /></ClipPath></Defs>
+      <G clipPath="url(#railArea)" opacity={0.5}>
+        <Path d={pathFor('rail', true)} stroke={C.z} strokeWidth={1.6} fill="none" />
+        <Path d={pathFor('wire', true)} stroke={C.accentText} strokeWidth={2} fill="none" />
+      </G>
+      <Path d={pathFor('rail', false)} stroke={C.z} strokeWidth={1.6} fill="none" />
+      <Path d={pathFor('wire', false)} stroke={C.accentText} strokeWidth={2} fill="none" />
+    </Svg>
+  );
+}
+
+/**
+ * Cross-section of a three-phase line with the phone, to scale: overhead conductors above the phone or a cable
+ * below it. points: conductors as seen from the phone, [horizontal, up] in metres.
+ */
+export function LineSketch({ points, distance, height, phone, width }: {
+  points: [number, number][]; /** labels of the two dimensions */ distance: string; height: string; phone: string; width: number;
+}) {
+  const h = 150, below = points[0][1] < 0;
+  const cx = points.reduce((s, p) => s + p[0], 0) / 3, cz = points.reduce((s, p) => s + p[1], 0) / 3;
+  const near = below ? cz : Math.min(...points.map((p) => p[1]));
+  const wide = Math.max(1, cx, ...points.map((p) => p[0])) - Math.min(0, ...points.map((p) => p[0]));
+  const tall = Math.max(...points.map((p) => Math.abs(p[1])));
+  const k = Math.min((width - 130) / wide, (h - 48) / tall);
+  // close conductors are drawn apart, otherwise a cable would be a single dot
+  const gap = Math.min(...[[0, 1], [1, 2], [0, 2]].map(([a, b]) => Math.hypot(points[a][0] - points[b][0], points[a][1] - points[b][1])));
+  const spread = Math.max(k, 13 / gap);
+  const px = width / 2 - (k * (wide + 2 * Math.min(0, ...points.map((p) => p[0])))) / 2, py = below ? 34 : h - 26;
+  const X = (x: number) => px + k * cx + spread * (x - cx), Y = (z: number) => py - k * near - spread * (z - near);
+  const ground = below ? py + 7 : h - 8, mx = px + k * cx, my = py - k * near;
+  return (
+    <Svg width={width} height={h}>
+      <Line x1={0} x2={width} y1={ground} y2={ground} stroke={C.dim} strokeWidth={1.5} />
+      <Rect x={px - 11} y={py - 3} width={22} height={6} rx={2} fill={C.text} />
+      <SvgText x={px - 16} y={py + 4} fill={C.dim} fontSize={11} textAnchor="end">{phone}</SvgText>
+      {mx - px > 14 && <Line x1={px + 14} x2={mx} y1={py} y2={py} stroke={C.dim} strokeWidth={1.2} strokeDasharray="4,3" />}
+      {mx - px > 14 && <SvgText x={(px + 14 + mx) / 2} y={py - 5} fill={C.text} fontSize={11} textAnchor="middle">{distance}</SvgText>}
+      <Line x1={mx} x2={mx} y1={below ? py + 5 : py} y2={below ? my - 10 : my + 6} stroke={C.dim} strokeWidth={1.2} strokeDasharray="4,3" />
+      <SvgText x={mx + 7} y={(py + my) / 2 + (below ? 6 : 4)} fill={C.text} fontSize={11}>{height}</SvgText>
+      {points.map(([x, z], i) => <Circle key={i} cx={X(x)} cy={Y(z)} r={5.5} fill={C.phases[i]} />)}
+    </Svg>
+  );
+}
+
+/** small sign for the placement of the phone: phone on the left, track on the right */
+export function RailPlacementIcon({ color }: { color: string }) {
+  return (
+    <Svg width={26} height={20}>
+      <Rect x={1.5} y={3} width={8} height={14} rx={1.8} fill="none" stroke={color} strokeWidth={1.6} />
+      {[3.5, 8, 12.5, 17].map((y) => <Line key={y} x1={14} x2={25} y1={y} y2={y} stroke={color} strokeWidth={1.4} />)}
+      {[16.5, 22.5].map((x) => <Line key={x} x1={x} x2={x} y1={0.5} y2={19.5} stroke={color} strokeWidth={1.6} />)}
     </Svg>
   );
 }
