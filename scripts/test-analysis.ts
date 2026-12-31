@@ -8,6 +8,7 @@ import { backgroundCov, backgroundField, backgroundIn, covRms } from '../src/bac
 import { quickSpace, QuickTracker } from '../src/quickfield.ts';
 import { RailRecorder, railCurrents, type RailGeometry } from '../src/railway.ts';
 import { runScene, SCENE, type Scene } from './railway-scene.ts';
+import { CABLES, runCable, sweep, type CableScene } from './cable-scene.ts';
 import { acView, RAIL_FREQS } from '../src/railwayac.ts';
 import { conductors, LINE_PRESETS, lineField, lineFrequencyField } from '../src/threephase.ts';
 
@@ -363,5 +364,28 @@ for (const [name, g] of Object.entries(LINE_PRESETS)) {
   const amps = r.ok ? lineFrequencyField(raw, r.frequency)! / lineField(g).perAmp : 0;
   check(`three-phase line: ${I} A from the samples of a turned phone`, Math.abs(amps - I) < 5, `${amps.toFixed(1)} A`);
   }
+}
+// --- cable locator: real conductors, both sensors with noise and offsets, four strokes of the phone
+{
+  const wall = { place: 'wall' as const, rho: 0.03, depth: 0.05, drop: 0.02, way: sweep({ from: -0.2, to: 0.2, n: 4, go: 2, rest: 0.9, dy: 0.08 }) };
+  const ground = { place: 'ground' as const, rho: 0.1, depth: 0.8, tremble: 0.06, sway: 1.2, way: sweep({ from: -0.6, to: 0.6, n: 4, go: 2.6, rest: 0.9, dy: 0.25 }) };
+  const scenes: [string, CableScene, { across: number; angle: number; depth: number; amps?: number }][] = [
+    ['one conductor in a wall, 5 A', { ...wall, angle: 80, cores: CABLES.single(5), lay: 0 }, { across: 2, angle: 5, depth: 1, amps: 5 }],
+    ['one conductor running sideways', { ...wall, angle: 150, cores: CABLES.single(5), lay: 0 }, { across: 2, angle: 5, depth: 1, amps: 5 }],
+    ['go and return side by side, 10 A', { ...wall, angle: 100, cores: CABLES.pair(10), lay: 0 }, { across: 2, angle: 5, depth: 1.5 }],
+    ['twisted three-core cable, 9 A', { ...wall, angle: 75, cores: CABLES.threeCore(9), lay: 0.2 }, { across: 2.5, angle: 10, depth: 1.5 }],
+    ['three balanced phases, 32 A', { ...wall, angle: 90, cores: CABLES.threePhase(32, 0.006), lay: 0.35 }, { across: 2.5, angle: 10, depth: 1.5 }],
+    ['one conductor in the ground, 20 A', { ...ground, angle: 80, cores: CABLES.single(20), lay: 0 }, { across: 8, angle: 5, depth: 10, amps: 20 }],
+  ];
+  for (const [name, scene, max] of scenes) {
+    const { log } = runCable({ seed: 77, ...scene }), x = log[log.length - 1];
+    check(`cable: ${name}`, log.length === 4 && x.sure && Math.abs(100 * x.across) < max.across && Math.abs(x.angle) < max.angle && Math.abs(100 * x.depth) < max.depth && (!max.amps || (x.current !== null && Math.abs(x.current - max.amps) < 0.12 * max.amps)),
+      x ? `${(100 * x.across).toFixed(1)} cm, ${x.angle.toFixed(1)}°, depth ${(100 * x.depth).toFixed(1)} cm, ${x.current?.toFixed(1) ?? '–'} A${x.sure ? '' : ', not sure'}` : 'no strokes');
+  }
+  const none = runCable({ seed: 77, ...wall, angle: 80, cores: CABLES.single(0), lay: 0 }).log;
+  check('cable: nothing found without current', none.length === 4 && none.every((x) => !x.clear && !(x.peak > 0.18)), none.map((x) => x.peak.toFixed(2)).join(' '));
+  // a stroke that is too long to follow: the path starts anew instead of giving a wrong place
+  const long = runCable({ seed: 5, ...wall, angle: 80, cores: CABLES.single(5), lay: 0, way: [{ x: -0.2, y: 0, go: 0, rest: 1.2 }, { x: 0.2, y: 0, go: 10, rest: 1.5 }] });
+  check('cable: too long a stroke is not used', long.log.length === 0 && long.finder.tracker.epoch === 2, `${long.log.length} results, path ${long.finder.tracker.epoch}`);
 }
 process.exit(fail ? 1 : 0);
